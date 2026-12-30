@@ -34,13 +34,16 @@ def test_upsert_checks_the_vector_width(db):
     assert np.allclose(db.get_vector("b"), [0.0, 1.0, 0.0, 0.0])  # the neighbour is untouched
 
 
-def test_the_vector_store_refuses_a_mismatched_block():
+def test_the_vector_store_refuses_a_mismatched_block(tmp_path):
     """The last line of defence, below the database's own checks."""
-    store = VectorStore("/dev/null", 4, "float32")
-    with pytest.raises(ValueError, match="shape"):
-        store.write(np.array([0, 1]), np.zeros((2, 6), dtype=np.float32))
-    with pytest.raises(ValueError, match="negative"):
-        store.read(np.array([-1]))
+    store = VectorStore(str(tmp_path / "vec.bin"), 4, "float32")
+    try:
+        with pytest.raises(ValueError, match="shape"):
+            store.write(np.array([0, 1]), np.zeros((2, 6), dtype=np.float32))
+        with pytest.raises(ValueError, match="negative"):
+            store.read(np.array([-1]))
+    finally:
+        store.close()
 
 
 def test_a_failed_batch_changes_nothing(tmp_path):

@@ -5,10 +5,10 @@ working set is bounded by the search chunk size rather than by the number of
 indexed vectors. Everything is written as it arrives; there is no separate
 "build the index" step and nothing to rebuild after a restart.
 
-Several processes may open the same directory at once. Writers take SQLite's
-write lock while they allocate row slots and store vectors, and readers check
-a version counter before each search, so a database can be shared by the
-workers of a web server or by pods on one network volume.
+Several processes and threads may share one database directory concurrently.
+Writers take SQLite's write lock while they allocate row slots and store
+vectors, and readers use lock-free snapshots with a readers-writer lock inside
+a process and a consistent SQLite version counter across processes.
 """
 from __future__ import annotations
 
@@ -17,48 +17,182 @@ import shutil
 import tempfile
 import threading
 import weakref
-from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from contextlib import contextmanager
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ._metadata_store import SLOT_REUSE_DELAY_SECONDS, MetadataStore, encode
-from ._vector_store import DTYPES, VectorStore, normalize
+from ._metadata_store import (
+    SLOT_REUSE_DELAY_SECONDS,
+    FilterPlan,
+    MetadataStore,
+    decode as decode_json,
+    encode,
+    validate_filter_tree,
+)
+from ._vector_store import CHUNK_BYTES, DEFAULT_SCAN_THREADS, DTYPES, VectorStore, normalize
 from .rerank import autocut as autocut_scores
 from .rerank import hybrid_rerank
 
 VECTOR_FILE = "vectors.bin"
 METADATA_FILE = "metadata.sqlite3"
 
-#: Rows moved per read/write round trip while compacting.
+#: Rows moved per read/write round trip while compacting (O(1) memory).
 MOVE_BATCH = 1024
 
-#: How many times a search starts over when compaction moves entries under it.
+#: Maximum ``row_bound`` for retaining an in-memory boolean active mask (<= 2 MiB).
+#: Above this threshold, free rows are queried per scan chunk in O(chunk_rows) RAM.
+ACTIVE_MASK_MAX_ROWS = 2_000_000
+
+#: How many times a search starts over when compaction or updates race under it.
 SEARCH_ATTEMPTS = 3
+
+#: How many times ``get_vector`` retries if compaction or slot reuse races it.
+GET_VECTOR_ATTEMPTS = 5
 
 SearchResult = Tuple[List[Any], List[float], List[Dict[str, Any]]]
 
 
-class VectorDatabase:
-    """Store embeddings with metadata and search them by cosine similarity.
+class _RWLock:
+    """Reentrant-safe readers-writer lock for intra-process read parallelism."""
 
-    Args:
-        path: directory holding the database. When omitted the database lives
-            in a temporary directory that is removed on ``close()``.
-        dtype: on-disk vector precision. ``"float32"`` is exact,
-            ``"float16"`` halves the file, ``"int8"`` quarters it with a small
-            loss of recall. Fixed on creation.
-        dimension: vector size. Detected from the first insertion if omitted.
-        shared_storage: set it to say whether the directory is on storage that
-            other machines can reach. It is detected from the filesystem type
-            when left out, and decides how SQLite journals its writes.
-        slot_reuse_delay: seconds a deleted row slot is left alone before a new
-            vector may take it. It has to outlast the longest search running
-            anywhere against this database.
-        auto_compact: close the gaps left by deletions and updates once they
-            reach this share of the file, and give the disk space back. Set it
-            to 0 to compact only when ``compact()`` is called; a value of 1 or
-            more means the same thing, since gaps can never be all of a file.
-    """
+    def __init__(self) -> None:
+        self._cond = threading.Condition(threading.Lock())
+        self._readers: Dict[int, int] = {}
+        self._writer_tid: Optional[int] = None
+        self._write_depth = 0
+        self._writers_waiting = 0
+
+    @contextmanager
+    def read_lock(self) -> Iterator[None]:
+        tid = threading.get_ident()
+        with self._cond:
+            if self._writer_tid == tid:
+                self._write_depth += 1
+                is_writer = True
+            else:
+                is_writer = False
+                if tid not in self._readers:
+                    while self._writer_tid is not None or self._writers_waiting > 0:
+                        self._cond.wait()
+                self._readers[tid] = self._readers.get(tid, 0) + 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                if is_writer:
+                    self._write_depth -= 1
+                    if self._write_depth == 0:
+                        self._writer_tid = None
+                        self._cond.notify_all()
+                else:
+                    depth = self._readers[tid] - 1
+                    if depth == 0:
+                        del self._readers[tid]
+                        if not self._readers:
+                            self._cond.notify_all()
+                    else:
+                        self._readers[tid] = depth
+
+    def _acquire_write(self) -> None:
+        tid = threading.get_ident()
+        with self._cond:
+            if self._writer_tid == tid:
+                self._write_depth += 1
+                return
+            if tid in self._readers:
+                raise RuntimeError("Cannot upgrade a held read lock to a write lock.")
+            self._writers_waiting += 1
+            try:
+                while self._writer_tid is not None or self._readers:
+                    self._cond.wait()
+                self._writer_tid = tid
+                self._write_depth = 1
+            finally:
+                self._writers_waiting -= 1
+                if self._writers_waiting == 0 and self._writer_tid is None:
+                    self._cond.notify_all()
+
+    def _release_write(self) -> None:
+        with self._cond:
+            if self._writer_tid != threading.get_ident() or self._write_depth <= 0:
+                raise RuntimeError("Cannot release write lock not held by current thread.")
+            self._write_depth -= 1
+            if self._write_depth == 0:
+                self._writer_tid = None
+                self._cond.notify_all()
+
+    def acquire(self) -> bool:
+        self._acquire_write()
+        return True
+
+    def release(self) -> None:
+        self._release_write()
+
+    @contextmanager
+    def write_lock(self) -> Iterator[None]:
+        self._acquire_write()
+        try:
+            yield
+        finally:
+            self._release_write()
+
+    def __enter__(self) -> None:
+        self._acquire_write()
+
+    def __exit__(self, *exc_info) -> None:
+        self._release_write()
+
+
+@dataclass(frozen=True)
+class _SyncState:
+    """Immutable view of database metadata state shared safely across reader threads."""
+
+    version: Tuple[int, int]
+    row_bound: int
+    active: Optional[np.ndarray]
+    has_free_rows: bool
+    vector_store: Optional[VectorStore]
+    dimension: Optional[int]
+
+
+def _cleanup_database(
+    vector_store_ref: List[Optional[VectorStore]],
+    metadata_store: MetadataStore,
+    temp_path: Optional[str],
+) -> None:
+    """Close file handles & SQLite connections before removing a temp directory."""
+    vs = vector_store_ref[0]
+    if vs is not None:
+        try:
+            vs.close()
+        except Exception:  # pragma: no cover
+            pass
+        vector_store_ref[0] = None
+    try:
+        metadata_store.close()
+    except Exception:  # pragma: no cover
+        pass
+    if temp_path is not None:
+        shutil.rmtree(temp_path, ignore_errors=True)
+
+
+def _validate_metadatas(metadatas: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Validate that every metadata dict has string keys and JSON-encodable values."""
+    cleaned: List[Dict[str, Any]] = []
+    for meta in metadatas:
+        doc = dict(meta or {})
+        for key in doc:
+            if not isinstance(key, str):
+                raise ValueError(f"Metadata keys must be strings, got {type(key).__name__}.")
+        encode(doc)
+        cleaned.append(doc)
+    return cleaned
+
+
+class VectorDatabase:
+    """Store embeddings with metadata and search them by cosine similarity."""
 
     def __init__(
         self,
@@ -68,48 +202,86 @@ class VectorDatabase:
         shared_storage: Optional[bool] = None,
         slot_reuse_delay: float = SLOT_REUSE_DELAY_SECONDS,
         auto_compact: float = 0.2,
+        scan_threads: Optional[int] = None,
     ):
         if dtype not in DTYPES:
             raise ValueError(f"Unsupported dtype {dtype!r}; expected one of {sorted(DTYPES)}")
         if dimension is not None and int(dimension) <= 0:
             raise ValueError(f"Vectors need at least one dimension, got {dimension}.")
+        if scan_threads is not None and int(scan_threads) <= 0:
+            raise ValueError(f"scan_threads must be >= 1, got {scan_threads}.")
 
-        self._temporary = path is None
-        self.path = path or tempfile.mkdtemp(prefix="minivectordb-")
-        os.makedirs(self.path, exist_ok=True)
-        # A database with nowhere to live gets a temporary directory. Tie its
-        # removal to this object, so a caller who never reaches close() -- an
-        # exception, a dropped reference, the interpreter shutting down --
-        # does not leave it behind.
-        self._cleanup = (
-            weakref.finalize(self, shutil.rmtree, self.path, True) if self._temporary else None
-        )
-        self.lock = threading.RLock()
-        self.slot_reuse_delay = slot_reuse_delay
-        self.auto_compact = auto_compact
+        if path is None:
+            self._temporary = True
+            self.path = tempfile.mkdtemp(prefix="minivectordb-")
+        else:
+            path_str = os.fspath(path)
+            if not path_str:
+                raise ValueError("Database path cannot be empty; pass None for a temporary database.")
+            self._temporary = False
+            self.path = path_str
 
-        self.metadata_store = MetadataStore(
-            os.path.join(self.path, METADATA_FILE), shared_storage=shared_storage
-        )
-        stored_dtype = self.metadata_store.get_config("dtype")
-        stored_dimension = self.metadata_store.get_config("dimension")
-        self.dtype = stored_dtype or dtype
-        self.dimension = stored_dimension or dimension
-        # Opening an existing database takes no write lock, so readers never
-        # queue behind each other or behind a writer.
-        if stored_dtype is None or (self.dimension and stored_dimension is None):
-            with self.metadata_store.transaction():
-                self.metadata_store.set_config("dtype", self.dtype)
-                if self.dimension:
-                    self.metadata_store.set_config("dimension", self.dimension)
-
+        self.metadata_store: Optional[MetadataStore] = None  # type: ignore[assignment]
         self.vector_store: Optional[VectorStore] = None
-        self._version: Optional[Tuple[int, int]] = None
-        self._row_bound = 0
-        self._active: Optional[np.ndarray] = None
-        if self.dimension:
-            self._open_vector_store()
-        self._sync()
+        self._vector_store_ref: List[Optional[VectorStore]] = [None]
+        try:
+            os.makedirs(self.path, exist_ok=True)
+            self._rwlock = _RWLock()
+            self.lock = self._rwlock
+            self._sync_lock = threading.Lock()
+            self.slot_reuse_delay = slot_reuse_delay
+            self.auto_compact = auto_compact
+            self.scan_threads = (
+                max(1, int(scan_threads)) if scan_threads is not None else DEFAULT_SCAN_THREADS
+            )
+
+            self.metadata_store = MetadataStore(
+                os.path.join(self.path, METADATA_FILE), shared_storage=shared_storage
+            )
+            stored_dtype = self.metadata_store.get_config("dtype")
+            stored_dimension = self.metadata_store.get_config("dimension")
+            self.dtype = stored_dtype or dtype
+            self.dimension = stored_dimension or (int(dimension) if dimension is not None else None)
+            if stored_dtype is None or (self.dimension is not None and stored_dimension is None):
+                with self.metadata_store.transaction():
+                    self.dtype = self.metadata_store.set_config_if_absent("dtype", self.dtype)
+                    if self.dimension is not None:
+                        self.dimension = self.metadata_store.set_config_if_absent(
+                            "dimension", int(self.dimension)
+                        )
+
+            self._cleanup = weakref.finalize(
+                self,
+                _cleanup_database,
+                self._vector_store_ref,
+                self.metadata_store,
+                self.path if self._temporary else None,
+            )
+
+            self._version: Optional[Tuple[int, int]] = None
+            self._row_bound = 0
+            self._active: Optional[np.ndarray] = None
+            self._has_free_rows = False
+            self._state: Optional[_SyncState] = None
+            if self.dimension is not None:
+                self._open_vector_store()
+            self._sync()
+        except BaseException:
+            if self.vector_store is not None:
+                try:
+                    self.vector_store.close()
+                except Exception:  # pragma: no cover
+                    pass
+                self.vector_store = None
+                self._vector_store_ref[0] = None
+            if self.metadata_store is not None:
+                try:
+                    self.metadata_store.close()
+                except Exception:  # pragma: no cover
+                    pass
+            if self._temporary:
+                shutil.rmtree(self.path, ignore_errors=True)
+            raise
 
     @property
     def shared_storage(self) -> bool:
@@ -117,46 +289,83 @@ class VectorDatabase:
         return self.metadata_store.shared_storage
 
     def _open_vector_store(self) -> None:
-        # The precision on disk wins: another process may have created the
-        # database with a different one.
         self.dtype = self.metadata_store.get_config("dtype") or self.dtype
-        self.vector_store = VectorStore(os.path.join(self.path, VECTOR_FILE), self.dimension, self.dtype)
+        store = VectorStore(
+            os.path.join(self.path, VECTOR_FILE),
+            self.dimension,
+            self.dtype,
+            scan_threads=self.scan_threads,
+        )
+        self.vector_store = store
+        self._vector_store_ref[0] = store
 
-    def _sync(self) -> None:
+    def _sync(self, *, force: bool = False) -> _SyncState:
         """Pick up writes made by this or any other process.
 
-        Everything cached here is derived from two cheap values: the highest
-        row slot ever allocated, and the slots that deletions have freed. Both
-        are re-read only when the database version says something changed.
+        On shared storage (NFS), reads SQLite metadata BEFORE calling
+        ``vector_store.reopen()`` so release-acquire ordering matches writers
+        (writer: ``pwrite -> fsync -> SQLite COMMIT``; reader: ``SQLite read -> reopen -> pread``).
         """
-        version = self.metadata_store.version()
-        if version == self._version:
-            return
+        if not force:
+            version = self.metadata_store.version()
+            state = self._state
+            if state is not None and self._version == version and state.version == version:
+                return state
 
-        self._version = version
-        if self.dimension is None:
-            self.dimension = self.metadata_store.get_config("dimension")
-            if self.dimension:
-                self._open_vector_store()
-        if self.vector_store is not None and self.metadata_store.shared_storage:
-            self.vector_store.reopen()  # revalidate the network filesystem cache
+        with self._sync_lock:
+            version = self.metadata_store.version()
+            state = self._state
+            if not force and state is not None and self._version == version and state.version == version:
+                return state
 
-        # Read the freed slots before the bound, never after: another process
-        # may extend the database between the two reads, and a slot it frees
-        # up there must not land outside the mask built here.
-        free_rows = self.metadata_store.free_rows()
-        self._row_bound = self.metadata_store.row_bound()
-        if free_rows.size:
-            # Freed slots still hold a row in the file; mask them out of scans.
-            masked = free_rows[free_rows < self._row_bound]
-            self._active = np.ones(self._row_bound, dtype=bool)
-            self._active[masked] = False
-        else:
-            self._active = None
+            # 1. Read consistent SQLite metadata snapshot FIRST.
+            with self.metadata_store.read_snapshot():
+                version = self.metadata_store.version()
+                dim_cfg = self.metadata_store.get_config("dimension") if (self.dimension is None or self.vector_store is None) else None
+                row_bound = self.metadata_store.row_bound()
+                if row_bound <= ACTIVE_MASK_MAX_ROWS:
+                    free_rows = self.metadata_store.free_rows()
+                    has_free = bool(free_rows.size)
+                    if has_free:
+                        masked = free_rows[free_rows < row_bound]
+                        active: Optional[np.ndarray] = np.ones(row_bound, dtype=bool)
+                        active[masked] = False
+                    else:
+                        active = None
+                else:
+                    has_free = self.metadata_store.has_free_rows()
+                    active = None
+
+            # 2. Open or revalidate vectors.bin AFTER observing the SQLite commit.
+            opened_now = False
+            if (self.dimension is None or self.vector_store is None) and dim_cfg is not None:
+                self.dimension = int(dim_cfg)
+                if self.vector_store is None:
+                    self._open_vector_store()
+                    opened_now = True
+            if self.vector_store is not None and self.metadata_store.shared_storage and not opened_now:
+                self.vector_store.reopen()
+
+            self._version = version
+            self._row_bound = row_bound
+            self._active = active
+            self._has_free_rows = has_free
+            new_state = _SyncState(
+                version=version,
+                row_bound=row_bound,
+                active=active,
+                has_free_rows=has_free,
+                vector_store=self.vector_store,
+                dimension=self.dimension,
+            )
+            self._state = new_state
+            return new_state
 
     # -- writing -----------------------------------------------------------
 
-    def store_embedding(self, unique_id: Any, embedding: Sequence[float], metadata: Optional[Dict[str, Any]] = None) -> None:
+    def store_embedding(
+        self, unique_id: Any, embedding: Sequence[float], metadata: Optional[Dict[str, Any]] = None
+    ) -> None:
         """Store one embedding. Raises ``ValueError`` if the id already exists."""
         self.store_embeddings_batch([unique_id], [embedding], [metadata or {}])
 
@@ -167,19 +376,21 @@ class VectorDatabase:
         metadatas: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> None:
         """Store many embeddings in one transaction."""
-        unique_ids, vectors, metadatas = self._check_batch(unique_ids, embeddings, metadatas)
+        unique_ids, encoded_uids, vectors, metadatas = self._check_batch(unique_ids, embeddings, metadatas)
         if not unique_ids:
             return
 
-        with self.lock, self.metadata_store.transaction():
-            # Inside the write transaction nothing else can allocate rows, so
-            # the checks below cannot go stale before the commit.
-            existing = self.metadata_store.existing_uids(unique_ids)
-            if existing:
-                raise ValueError(f"Unique ID already exists: {sorted(existing)[0]}")
-            self._insert(unique_ids, vectors, metadatas)
-
-        with self.lock:
+        with self._rwlock.write_lock():
+            prev_dim, prev_vs = self.dimension, self.vector_store
+            try:
+                with self.metadata_store.transaction():
+                    existing = self.metadata_store.existing_uids(encoded_uids, pre_encoded=True)
+                    if existing:
+                        raise ValueError(f"Unique ID already exists: {sorted(existing)[0]}")
+                    self._insert(unique_ids, encoded_uids, vectors, metadatas)
+            except BaseException:
+                self._rollback_vector_store(prev_dim, prev_vs)
+                raise
             self._sync()
 
     def upsert_embedding(
@@ -195,30 +406,39 @@ class VectorDatabase:
         metadatas: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> None:
         """Store many embeddings, replacing any id that is already there."""
-        unique_ids, vectors, metadatas = self._check_batch(unique_ids, embeddings, metadatas)
+        unique_ids, encoded_uids, vectors, metadatas = self._check_batch(unique_ids, embeddings, metadatas)
         if not unique_ids:
             return
 
-        with self.lock, self.metadata_store.transaction():
-            rows = self.metadata_store.rows_for(unique_ids)
-            encoded = [encode(unique_id) for unique_id in unique_ids]
-            known = [index for index, uid in enumerate(encoded) if uid in rows]
-            fresh = [index for index, uid in enumerate(encoded) if uid not in rows]
+        with self._rwlock.write_lock():
+            prev_dim, prev_vs = self.dimension, self.vector_store
+            try:
+                with self.metadata_store.transaction():
+                    self._ensure_vector_store_for_write(int(vectors.shape[1]))
+                    rows = self.metadata_store.rows_for(encoded_uids, pre_encoded=True)
+                    known = [index for index, uid in enumerate(encoded_uids) if uid in rows]
+                    fresh = [index for index, uid in enumerate(encoded_uids) if uid not in rows]
 
-            if known:
-                self._overwrite(
-                    [rows[encoded[index]] for index in known],
-                    vectors[known],
-                    [metadatas[index] for index in known],
-                )
-            if fresh:
-                self._insert(
-                    [unique_ids[index] for index in fresh],
-                    vectors[fresh],
-                    [metadatas[index] for index in fresh],
-                )
-
-        with self.lock:
+                    # Always insert BEFORE _overwrite: _overwrite's relocate() inserts
+                    # old committed slots into free_rows inside this uncommitted
+                    # transaction, so running _insert first ensures fresh rows can
+                    # NEVER overwrite live committed slots before COMMIT.
+                    if fresh:
+                        self._insert(
+                            [unique_ids[index] for index in fresh],
+                            [encoded_uids[index] for index in fresh],
+                            vectors[fresh],
+                            [metadatas[index] for index in fresh],
+                        )
+                    if known:
+                        self._overwrite(
+                            [rows[encoded_uids[index]] for index in known],
+                            vectors[known],
+                            [metadatas[index] for index in known],
+                        )
+            except BaseException:
+                self._rollback_vector_store(prev_dim, prev_vs)
+                raise
             self._sync()
         if known:
             self._compact_if_needed()
@@ -242,109 +462,127 @@ class VectorDatabase:
         embeddings: Optional[Sequence[Sequence[float]]] = None,
         metadatas: Optional[Sequence[Dict[str, Any]]] = None,
     ) -> None:
-        """Replace vectors, metadata, or both, of ids that already exist.
-
-        Metadata is replaced whole, not merged. A new vector goes into a
-        newly claimed row slot and the entry is moved to it, so a search
-        reading the old slot is never shown a half-written row; the slot left
-        behind is reclaimed like any other gap.
-        """
+        """Replace vectors, metadata, or both, of ids that already exist."""
         unique_ids = list(unique_ids)
-        if not unique_ids:
-            return
         if embeddings is None and metadatas is None:
+            if not unique_ids:
+                return
             raise ValueError("Nothing to update: pass embeddings, metadata, or both.")
-
-        if len({encode(unique_id) for unique_id in unique_ids}) != len(unique_ids):
-            raise ValueError("Duplicate unique IDs in the same batch.")
 
         vectors = None
         if embeddings is not None:
             vectors = self._check_vectors(embeddings, len(unique_ids))
         if metadatas is not None:
-            metadatas = [dict(meta or {}) for meta in metadatas]
             if len(metadatas) != len(unique_ids):
                 raise ValueError("Metadata dictionaries must be provided for all unique IDs.")
+            metadatas = _validate_metadatas(metadatas)
 
-        with self.lock, self.metadata_store.transaction():
-            rows = self.metadata_store.rows_for(unique_ids)
-            encoded = [encode(unique_id) for unique_id in unique_ids]
-            missing = [unique_ids[index] for index, uid in enumerate(encoded) if uid not in rows]
-            if missing:
-                raise ValueError(f"Unique ID does not exist: {missing[0]!r}")
-            self._overwrite([rows[uid] for uid in encoded], vectors, metadatas)
+        if not unique_ids:
+            return
 
-        with self.lock:
+        encoded_uids = [encode(unique_id) for unique_id in unique_ids]
+        if len(set(encoded_uids)) != len(unique_ids):
+            raise ValueError("Duplicate unique IDs in the same batch.")
+
+        with self._rwlock.write_lock():
+            prev_dim, prev_vs = self.dimension, self.vector_store
+            try:
+                with self.metadata_store.transaction():
+                    rows = self.metadata_store.rows_for(encoded_uids, pre_encoded=True)
+                    missing = [
+                        unique_ids[index] for index, uid in enumerate(encoded_uids) if uid not in rows
+                    ]
+                    if missing:
+                        raise ValueError(f"Unique ID does not exist: {missing[0]!r}")
+                    if vectors is not None:
+                        self._ensure_vector_store_for_write(int(vectors.shape[1]))
+                    self._overwrite([rows[uid] for uid in encoded_uids], vectors, metadatas)
+            except BaseException:
+                self._rollback_vector_store(prev_dim, prev_vs)
+                raise
             self._sync()
         if vectors is not None:
             self._compact_if_needed()
 
+    def _rollback_vector_store(
+        self, prev_dim: Optional[int], prev_vs: Optional[VectorStore]
+    ) -> None:
+        if prev_vs is None and self.vector_store is not None:
+            try:
+                self.vector_store.close()
+            except Exception:  # pragma: no cover
+                pass
+            self.vector_store = None
+            self._vector_store_ref[0] = None
+        if prev_dim is None:
+            self.dimension = None
+
     def _check_batch(self, unique_ids, embeddings, metadatas):
-        """Validate a batch of ids, vectors and metadata that belong together."""
         unique_ids = list(unique_ids)
         vectors = self._check_vectors(embeddings, len(unique_ids))
-        metadatas = [dict(meta or {}) for meta in (metadatas or [{}] * len(unique_ids))]
-        if len(metadatas) != len(unique_ids):
-            raise ValueError("Metadata dictionaries must be provided for all unique IDs.")
-        if len({encode(unique_id) for unique_id in unique_ids}) != len(unique_ids):
+        if metadatas is None:
+            cleaned_metas = [{} for _ in range(len(unique_ids))]
+        else:
+            if len(metadatas) != len(unique_ids):
+                raise ValueError("Metadata dictionaries must be provided for all unique IDs.")
+            cleaned_metas = _validate_metadatas(metadatas)
+        encoded_uids = [encode(unique_id) for unique_id in unique_ids]
+        if len(set(encoded_uids)) != len(unique_ids):
             raise ValueError("Duplicate unique IDs in the same batch.")
-        return unique_ids, vectors, metadatas
+        return unique_ids, encoded_uids, vectors, cleaned_metas
 
     def _check_vectors(self, embeddings, count: int) -> np.ndarray:
-        """Shape a batch of embeddings, refusing anything the file cannot hold.
-
-        Every check happens before a single byte is written: a vector of the
-        wrong width would otherwise run over the row that follows it, and a
-        write that has already happened cannot be rolled back with the
-        metadata transaction.
-        """
         vectors = np.asarray(embeddings, dtype=np.float32)
+        if count == 0:
+            if vectors.size == 0 and vectors.ndim in (1, 2):
+                return vectors.reshape(0, vectors.shape[1] if vectors.ndim == 2 else 0)
+            raise ValueError("Got a different number of unique ids and embeddings.")
         if vectors.ndim == 1:
             vectors = vectors.reshape(1, -1)
         if vectors.ndim != 2:
-            raise ValueError(f"Embeddings must be one vector or a list of vectors, got {vectors.ndim} dimensions.")
+            raise ValueError(
+                f"Embeddings must be one vector or a list of vectors, got {vectors.ndim} dimensions."
+            )
         if vectors.shape[0] != count:
             raise ValueError("Got a different number of unique ids and embeddings.")
         if vectors.shape[1] == 0:
             raise ValueError("Embeddings need at least one dimension.")
-        expected = self.dimension if self.dimension is not None else self.metadata_store.get_config("dimension")
+        # Check finiteness in bounded CHUNK_BYTES slices so huge batches don't allocate a huge bool mask.
+        step = max(1, CHUNK_BYTES // max(1, vectors.shape[1] * 4))
+        for start in range(0, vectors.shape[0], step):
+            if not np.isfinite(vectors[start : start + step]).all():
+                raise ValueError("Embeddings cannot contain NaN or infinite values.")
+        expected = self.dimension
+        if expected is None:
+            with self._rwlock.read_lock():
+                expected = self.metadata_store.get_config("dimension")
         if expected is not None and vectors.shape[1] != expected:
             raise ValueError(f"Expected {expected}-dimensional embeddings, got {vectors.shape[1]}.")
         return vectors
 
-    def _insert(self, unique_ids, vectors, metadatas) -> None:
-        """Claim row slots and fill them. The write transaction must be held."""
+    def _ensure_vector_store_for_write(self, width: int) -> None:
         stored_dimension = self.metadata_store.get_config("dimension")
         if stored_dimension is None:
-            stored_dimension = int(vectors.shape[1])
-            self.metadata_store.set_config("dimension", stored_dimension)
-        if vectors.shape[1] != stored_dimension:
-            raise ValueError(f"Expected {stored_dimension}-dimensional embeddings, got {vectors.shape[1]}.")
-        if self.dimension is None:
-            store = VectorStore(os.path.join(self.path, VECTOR_FILE), stored_dimension, self.dtype)
-            self.dimension, self.vector_store = stored_dimension, store
+            stored_dimension = self.metadata_store.set_config_if_absent("dimension", width)
+        if width != stored_dimension:
+            raise ValueError(f"Expected {stored_dimension}-dimensional embeddings, got {width}.")
+        if self.dimension is None or self.vector_store is None:
+            self.dimension = int(stored_dimension)
+            self._open_vector_store()
 
+    def _insert(self, unique_ids, encoded_uids, vectors, metadatas) -> None:
+        """Claim row slots and fill them in bounded RAM. Write transaction must be held."""
+        self._ensure_vector_store_for_write(int(vectors.shape[1]))
         rows = self.metadata_store.allocate_rows(len(unique_ids), self.slot_reuse_delay)
-        self.vector_store.write(np.asarray(rows, dtype=np.int64), normalize(vectors))
-        self.vector_store.sync()  # the vectors must be readable before the commit
+        self.vector_store.write(np.asarray(rows, dtype=np.int64), vectors, normalize_rows=True)
+        self.vector_store.sync()  # vectors must be durable before metadata commits
         self.metadata_store.add(list(zip(rows, unique_ids, metadatas)))
 
     def _overwrite(self, rows, vectors, metadatas) -> None:
-        """Give existing entries a new vector, new metadata, or both.
-
-        A new vector goes into a newly claimed slot and the entry is moved to
-        it, rather than being written over where it already sits. A row's
-        contents never change while an entry points at it, so a search reading
-        that row cannot end up pairing one generation's score with another
-        generation's document: the file is written before the metadata is
-        committed, and no reader can see far enough inside a writer's
-        transaction to know that a rewrite is under way.
-
-        The write transaction must be held.
-        """
+        """Give existing entries a new vector, new metadata, or both."""
         if vectors is not None:
             fresh = self.metadata_store.allocate_rows(len(rows), self.slot_reuse_delay)
-            self.vector_store.write(np.asarray(fresh, dtype=np.int64), normalize(vectors))
+            self.vector_store.write(np.asarray(fresh, dtype=np.int64), vectors, normalize_rows=True)
             self.vector_store.sync()  # readable before the entry points at it
             self.metadata_store.relocate(list(zip(rows, fresh)))
             rows = fresh
@@ -354,131 +592,124 @@ class VectorDatabase:
     # -- deleting ----------------------------------------------------------
 
     def delete_embedding(self, unique_id: Any) -> None:
-        """Delete one embedding. Raises ``ValueError`` if the id is unknown."""
         self.delete_embeddings_batch([unique_id])
 
     def delete_embeddings_batch(self, unique_ids: Sequence[Any]) -> None:
-        """Delete many embeddings, freeing their row slots for reuse."""
         unique_ids = list(unique_ids)
-        with self.lock, self.metadata_store.transaction():
-            existing = self.metadata_store.existing_uids(unique_ids)
-            missing = [unique_id for unique_id in unique_ids if encode(unique_id) not in existing]
+        if not unique_ids:
+            return
+        encoded_uids = [encode(unique_id) for unique_id in unique_ids]
+        with self._rwlock.write_lock(), self.metadata_store.transaction():
+            existing = self.metadata_store.existing_uids(encoded_uids, pre_encoded=True)
+            missing = [
+                unique_id for unique_id, enc in zip(unique_ids, encoded_uids) if enc not in existing
+            ]
             if missing:
                 raise ValueError(f"Unique ID does not exist: {missing[0]!r}")
+            rows = self.metadata_store.remove(encoded_uids, pre_encoded=True)
 
-            # The rows are freed in the metadata and nothing else is done to
-            # them. Blanking them here would be a write outside the write
-            # lock, which another process's compaction could be filling at
-            # that very moment; the free list already keeps them out of
-            # searches, and compaction overwrites or truncates them away.
-            rows = self.metadata_store.remove(unique_ids)
-
-        with self.lock:
+        with self._rwlock.write_lock():
             self._sync()
         if rows:
             self._compact_if_needed()
 
-    # -- compacting --------------------------------------------------------
+    # -- compacting (strictly O(1) memory) ---------------------------------
 
     def holes(self) -> int:
-        """Row slots the file holds that no entry uses."""
-        with self.lock:
-            self._sync()
-            return max(0, self._row_bound - len(self))
+        with self._rwlock.read_lock():
+            state = self._sync()
+            return max(0, state.row_bound - self.metadata_store.count())
 
     def _compact_if_needed(self) -> None:
         if self.auto_compact <= 0:
             return
-        bound = self._row_bound
-        if bound and (bound - len(self)) >= self.auto_compact * bound:
+        with self._rwlock.read_lock():
+            bound = self._row_bound
+            live = self.metadata_store.count()
+        if bound and (bound - live) >= self.auto_compact * bound:
             self.compact()
 
     def compact(self) -> int:
-        """Close the gaps deletions left, and give the disk space back.
-
-        Entries at the end of the file move into the free slots in front of
-        them, then the file is truncated. Returns how many rows it moved.
-
-        Searches running at the same time stay correct: a moved entry is
-        found in its new slot, and the copy left at the old one is dropped
-        because no entry claims that slot any more. A search that is reading
-        the file while it is compacted may miss the entries being moved.
-        """
-        moves = []
-        with self.lock, self.metadata_store.transaction():
+        """Close gaps left by deletions/updates and shrink ``vectors.bin`` in O(1) RAM."""
+        moved = 0
+        with self._rwlock.write_lock(), self.metadata_store.transaction():
             if self.vector_store is None:
-                return 0
+                dim = self.metadata_store.get_config("dimension")
+                if dim is None:
+                    return 0
+                self.dimension = int(dim)
+                self._open_vector_store()
+            elif self.metadata_store.shared_storage:
+                self.vector_store.reopen()
             live = self.metadata_store.count()
             bound = self.metadata_store.row_bound()
-            # When there are no gaps there is nothing to move, but the file may
-            # still be longer than the database needs: a compaction killed
-            # between its two steps leaves that space behind, and the truncate
-            # below is what reclaims it.
             if bound > live:
-                moves = self._plan_and_move(live)
+                moved = self._plan_and_move_streaming(live)
 
         self._truncate_to(live)
-        with self.lock:
+        with self._rwlock.write_lock():
             self._sync()
-        return len(moves)
+        return moved
 
-    def _plan_and_move(self, live: int) -> list:
-        """Move the entries above ``live`` into the gaps below it."""
-        free_rows = self.metadata_store.free_rows()
-        all_rows = self.metadata_store.all_rows()
-        free = free_rows[free_rows < live]
-        tail = all_rows[all_rows >= live][::-1]
-        width = min(free.size, tail.size)
-        sources, targets = tail[:width], free[:width]
-
-        for start in range(0, width, MOVE_BATCH):
-            batch = slice(start, start + MOVE_BATCH)
-            self.vector_store.write(targets[batch], self.vector_store.read(sources[batch]))
-        self.vector_store.sync()
-
-        moves = list(zip(sources.tolist(), targets.tolist()))
-        self.metadata_store.move_rows(moves)
+    def _plan_and_move_streaming(self, live: int) -> int:
+        moved = 0
+        while True:
+            sources, targets = self.metadata_store.next_compact_batch(live, MOVE_BATCH)
+            if sources.size == 0:
+                break
+            self.vector_store.copy_rows(sources, targets)
+            self.metadata_store.apply_compact_batch(sources, targets)
+            moved += int(sources.size)
+        if moved:
+            self.vector_store.sync()
         self.metadata_store.reset_free_rows(live)
-        self.metadata_store.bump_layout_version()  # searches in flight must start over
-        return moves
+        self.metadata_store.bump_layout_version()
+        return moved
 
     def _truncate_to(self, live: int) -> None:
-        """Shrink the file to ``live`` rows, if that is still the right size.
-
-        Shrinking needs the write lock again, and needs the database to still
-        end where the compaction left it: another process may have appended
-        rows in between, and those must not be cut off.
-        """
-        with self.lock, self.metadata_store.transaction():
+        with self._rwlock.write_lock(), self.metadata_store.transaction():
             if self.vector_store is not None and self.metadata_store.row_bound() == live:
                 self.vector_store.truncate(live)
 
     # -- reading -----------------------------------------------------------
 
     def get_vector(self, unique_id: Any) -> np.ndarray:
-        """Return the stored vector for an id, as a unit vector.
-
-        A quantized vector is a rounded unit vector, so it is normalized on
-        the way out. That keeps this in step with the scores a search
-        reports, which are similarities to exactly this vector.
-        """
-        with self.lock:
-            for _ in range(SEARCH_ATTEMPTS):
-                # Which row holds the entry, and what that row holds, are two
-                # reads; compaction between them would answer for a row the
-                # entry has just left.
+        """Return the stored vector for an id, as a unit vector."""
+        with self._rwlock.read_lock():
+            for _ in range(GET_VECTOR_ATTEMPTS):
+                state = self._sync()
+                v_before = self.metadata_store.version()
+                if v_before != state.version:
+                    state = self._sync(force=True)
+                    v_before = state.version
                 layout = self.metadata_store.layout_version()
                 row = self.metadata_store.row_for(unique_id)
                 if row is None:
                     raise ValueError("Unique ID does not exist.")
-                vector = normalize(self.vector_store.read(np.array([row], dtype=np.int64)))[0]
-                if self.metadata_store.layout_version() == layout:
-                    break
-            return vector
+                vs = state.vector_store
+                if vs is None:
+                    self._sync(force=True)
+                    continue
+                if self.metadata_store.shared_storage and (
+                    row >= state.row_bound or self.metadata_store.version() != state.version
+                ):
+                    # Peer wrote (possibly into a reused slot < row_bound): reopen NFS cache first!
+                    self._sync(force=True)
+                    continue
+                raw = vs.read(np.array([row], dtype=np.int64))
+                vector = (raw if self.dtype == "float32" else normalize(raw, copy=False))[0]
+                if self.metadata_store.layout_version() != layout:
+                    continue
+                if self.metadata_store.version() == v_before:
+                    return vector
+                if not self.metadata_store.shared_storage and self.metadata_store.row_for(unique_id) == row:
+                    return vector
+            raise RuntimeError(
+                f"Vector for {unique_id!r} moved concurrently during {GET_VECTOR_ATTEMPTS} read attempts."
+            )
 
     def get_metadata(self, unique_id: Any) -> Dict[str, Any]:
-        """Return the metadata document for an id."""
-        with self.lock:
+        with self._rwlock.read_lock():
             metadata = self.metadata_store.metadata_for(unique_id)
             if metadata is None:
                 raise ValueError("Unique ID does not exist.")
@@ -486,18 +717,42 @@ class VectorDatabase:
 
     def iter_entries(self) -> Iterable[Tuple[Any, Dict[str, Any]]]:
         """Iterate over ``(unique_id, metadata)`` pairs without loading them all."""
-        for _, unique_id, metadata in self.metadata_store.iter_entries():
-            yield unique_id, metadata
+        last_uid = ""
+        page_size = 1000
+        while True:
+            with self._rwlock.read_lock():
+                with self.metadata_store._checkout_read_conn() as c:
+                    page = c.execute(
+                        "SELECT uid, meta FROM entries WHERE uid > ? ORDER BY uid LIMIT ?",
+                        (last_uid, page_size),
+                    ).fetchall()
+            if not page:
+                return
+            for uid, meta in page:
+                yield decode_json(uid), decode_json(meta)
+            last_uid = page[-1][0]
 
     def __len__(self) -> int:
-        with self.lock:
+        with self._rwlock.read_lock():
             return self.metadata_store.count()
 
     def __contains__(self, unique_id: Any) -> bool:
-        with self.lock:
+        with self._rwlock.read_lock():
             return self.metadata_store.contains(unique_id)
 
     # -- searching ---------------------------------------------------------
+
+    def _check_query(self, embedding: Sequence[float]) -> np.ndarray:
+        query_arr = np.asarray(embedding, dtype=np.float32)
+        if query_arr.ndim == 2 and query_arr.shape[0] == 1:
+            query_arr = query_arr[0]
+        if query_arr.ndim != 1 or query_arr.size == 0:
+            raise ValueError(
+                f"Query embedding must be a non-empty 1-D vector, got shape {query_arr.shape}."
+            )
+        if not np.isfinite(query_arr).all():
+            raise ValueError("Query embedding cannot contain NaN or infinite values.")
+        return query_arr
 
     def find_most_similar(
         self,
@@ -508,27 +763,31 @@ class VectorDatabase:
         k: int = 5,
         autocut: bool = False,
     ) -> SearchResult:
-        """Return the ``k`` closest ``(ids, scores, metadatas)`` to ``embedding``.
-
-        Scores are cosine similarities in ``[-1, 1]``, highest first. Each
-        filter accepts a dictionary or a list of dictionaries; values may be
-        plain values or operator documents such as ``{"$gt": 10}``.
-        """
+        """Return the ``k`` closest ``(ids, scores, metadatas)`` to ``embedding``."""
         empty: SearchResult = ([], [], [])
-        with self.lock:
-            if k <= 0:
-                return empty
+        validate_filter_tree(metadata_filter, exclude_filter, or_filters)
+        if k <= 0:
+            return empty
+        query_arr = self._check_query(embedding)
+
+        with self._rwlock.read_lock():
             for _ in range(SEARCH_ATTEMPTS):
+                v_start = self.metadata_store.version()
                 layout = self.metadata_store.layout_version()
-                found = self._search_once(embedding, metadata_filter, exclude_filter, or_filters, k)
+                found = self._search_once(query_arr, metadata_filter, exclude_filter, or_filters, k)
                 if found is None:
+                    # Retry if compaction or concurrent relocation happened during the pass.
+                    if (
+                        self.metadata_store.layout_version() != layout
+                        or self.metadata_store.version() != v_start
+                    ):
+                        continue
                     return empty
-                if found[3].all() and self.metadata_store.layout_version() == layout:
+                rows, scores, entries, settled, complete = found
+                if complete and settled.all() and self.metadata_store.layout_version() == layout:
                     break
-                # Something was written where this search was reading: entries
-                # moved by compaction, or rewritten in place. Take it again.
             else:
-                found = self._settled(found)  # keep only what stayed still
+                found = self._settled(found)
             if found is None:
                 return empty
             rows, scores, entries = found[:3]
@@ -552,62 +811,160 @@ class VectorDatabase:
 
         return ids, distances, metadatas
 
-    def _search_once(self, embedding, metadata_filter, exclude_filter, or_filters, k):
+    def _build_chunk_mask(
+        self, state: _SyncState, plan: FilterPlan
+    ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[Callable[[int, int], Optional[np.ndarray]]]]:
+        """Translate ``(state, plan)`` into bounded-memory ``(active, candidate_rows, chunk_mask_fn)``."""
+        active = state.active
+        candidate_rows: Optional[np.ndarray] = None
+        chunk_mask_fn: Optional[Callable[[int, int], Optional[np.ndarray]]] = None
+
+        # For plan.mode == "include", plan.rows come from meta_index (which never
+        # contains deleted rows; concurrent deletes are filtered by fetch()), so
+        # we MUST NOT attach _free_chunk_mask or bypass _search_gather() on >2M DBs!
+        if plan.mode == "include":
+            return active, plan.rows, None
+
+        if active is None and state.has_free_rows:
+            ms = self.metadata_store
+
+            def _free_chunk_mask(start: int, end: int) -> Optional[np.ndarray]:
+                freed = ms.free_rows_in_range(start, end)
+                if freed.size == 0:
+                    return None
+                m = np.ones(end - start, dtype=bool)
+                m[freed - start] = False
+                return m
+
+            chunk_mask_fn = _free_chunk_mask
+
+        if plan.mode == "exclude":
+            ex = plan.rows
+            if ex is not None and ex.size:
+                if state.row_bound <= ACTIVE_MASK_MAX_ROWS:
+                    ex_in = ex[ex < state.row_bound]
+                    if ex_in.size:
+                        mask = active.copy() if active is not None else np.ones(state.row_bound, dtype=bool)
+                        mask[ex_in] = False
+                        active = mask
+                else:
+                    prev_fn = chunk_mask_fn
+
+                    def _exclude_chunk_mask(start: int, end: int) -> Optional[np.ndarray]:
+                        base = prev_fn(start, end) if prev_fn is not None else None
+                        lo = int(np.searchsorted(ex, start, side="left"))
+                        hi = int(np.searchsorted(ex, end, side="left"))
+                        if hi <= lo:
+                            return base
+                        m = base if base is not None else np.ones(end - start, dtype=bool)
+                        m[ex[lo:hi] - start] = False
+                        return m
+
+                    chunk_mask_fn = _exclude_chunk_mask
+        elif plan.mode == "chunked":
+            filt_fn = plan.chunk_mask
+            prev_fn = chunk_mask_fn
+            if prev_fn is None:
+                chunk_mask_fn = filt_fn
+            else:
+                def _combined_chunk_mask(start: int, end: int) -> np.ndarray:
+                    m = filt_fn(start, end)
+                    if not m.any():
+                        return m
+                    f = prev_fn(start, end)
+                    return m if f is None else (m & f)
+
+                chunk_mask_fn = _combined_chunk_mask
+
+        return active, candidate_rows, chunk_mask_fn
+
+    def _search_once(self, query_arr, metadata_filter, exclude_filter, or_filters, k):
         """One pass: choose candidate rows, then score them from a fresh read."""
-        self._sync()  # pick up anything another process wrote
-        if self.vector_store is None:
+        state = self._sync()
+        vs = state.vector_store
+        if vs is None:
+            return None
+        if query_arr.shape[0] != state.dimension:
+            raise ValueError(
+                f"Expected {state.dimension}-dimensional query embedding, got {query_arr.shape[0]}."
+            )
+
+        v_plan = self.metadata_store.version()
+        plan = self.metadata_store.plan_filter(metadata_filter, exclude_filter, or_filters)
+        if plan.mode == "empty":
             return None
 
-        candidate_rows = self.metadata_store.filter_rows(metadata_filter, exclude_filter, or_filters)
-        if candidate_rows is not None and candidate_rows.size == 0:
-            return None
+        # If concurrent inserts/updates relocated matching rows past state.row_bound
+        # between _sync() and plan_filter(), refresh state before scanning so we
+        # don't drop live rows or return a spurious empty result.
+        if plan.mode == "include" and plan.rows is not None and plan.rows.size:
+            if int(plan.rows.max()) >= state.row_bound:
+                state = self._sync(force=True)
+                vs = state.vector_store
+                if vs is None:
+                    return None
 
-        query = normalize(np.asarray(embedding, dtype=np.float32))[0]
-        rows, _ = self.vector_store.search(
+        query = normalize(query_arr, copy=True)[0]
+        active, candidate_rows, chunk_mask_fn = self._build_chunk_mask(state, plan)
+        scanned_rows, _ = vs.search(
             query,
             k=k,
-            n_rows=self._row_bound,
-            active=self._active,
+            n_rows=state.row_bound,
+            active=active,
             candidate_rows=candidate_rows,
+            chunk_mask_fn=chunk_mask_fn,
         )
-        if rows.size == 0:
+        if scanned_rows.size == 0:
             return None
 
-        # The scan picks the candidates; their scores are then taken from a
-        # fresh read of those few rows. A slot that another process gave to a
-        # different vector while the scan was running is therefore scored as
-        # what it holds now, never as what it held before.
-        entries = self.metadata_store.fetch(rows.tolist())
-        rows = np.array([row for row in rows.tolist() if row in entries], dtype=np.int64)
+        v_before = self.metadata_store.version()
+        if self.metadata_store.shared_storage and v_before != state.version:
+            # Peer committed since _sync() (possibly reusing a slot < row_bound):
+            # revalidate NFS handle before reading vectors.
+            state = self._sync(force=True)
+            vs = state.vector_store
+            v_before = state.version
+
+        entries = self.metadata_store.fetch(scanned_rows.tolist())
+        rows = np.array([row for row in scanned_rows.tolist() if row in entries], dtype=np.int64)
         if rows.size == 0:
             return None
-        # Normalize what was read before scoring it: a quantized vector is a
-        # rounded unit vector, so its own length is only nearly 1, and the
-        # scores have to stay the cosine similarities they are documented to
-        # be. For float32 this changes nothing.
-        scores = normalize(self.vector_store.read(rows)) @ query
+        complete = rows.size == scanned_rows.size
 
-        # Read the entries again around the vector read. An entry rewritten in
-        # place between the two reads would otherwise be reported with the new
-        # vector's score beside the old document -- neither stale nor fresh,
-        # but half of each.
-        after = self.metadata_store.fetch(rows.tolist())
-        settled = np.array([after.get(row) == entries[row] for row in rows.tolist()], dtype=bool)
-        return rows, scores, entries, settled
+        raw = vs.read(rows)
+        scores = (raw if self.dtype == "float32" else normalize(raw, copy=False)) @ query
+
+        v_after = self.metadata_store.version()
+        if v_after == v_before:
+            settled = np.ones(rows.size, dtype=bool)
+        else:
+            after = self.metadata_store.fetch(rows.tolist())
+            settled = np.array([after.get(row) == entries[row] for row in rows.tolist()], dtype=bool)
+
+        # If a filter applied and any write committed since before plan_filter(),
+        # re-verify each returned row strictly in O(k log N) / O(1) RAM via
+        # row_range=(r, r+1) windows (never spanning min(rows)..max(rows)!).
+        if plan.mode != "all" and v_after != v_plan:
+            row_list = rows.tolist()
+            still_ok = np.ones(len(row_list), dtype=bool)
+            for idx, r in enumerate(row_list):
+                sub = self.metadata_store._evaluate_filters(
+                    metadata_filter, exclude_filter, or_filters, limit=None, row_range=(r, r + 1)
+                )
+                if sub is not None:
+                    matched = r in sub.rows.tolist()
+                    still_ok[idx] = (not matched) if sub.negated else matched
+            settled = settled & still_ok
+
+        return rows, scores, entries, settled, complete
 
     def _settled(self, found):
-        """Drop results that were being written while they were read.
-
-        Only reached when writers kept changing the rows this search was
-        looking at for as long as it ran. Such a search may come back short,
-        but never with a score and a document that disagree.
-        """
         if found is None:
             return None
-        rows, scores, entries, settled = found
+        rows, scores, entries, settled, complete = found
         if not settled.any():
             return None
-        return rows[settled], scores[settled], entries, settled[settled]
+        return rows[settled], scores[settled], entries, settled[settled], complete
 
     def hybrid_rerank_results(
         self,
@@ -617,31 +974,28 @@ class VectorDatabase:
         k: int = 5,
         weights: Tuple[float, float, float] = (0.80, 0.15, 0.05),
     ) -> Tuple[List[str], List[float]]:
-        """Rerank search results with hashed character n-grams and fuzzy matching."""
         return hybrid_rerank(sentences, search_scores, query, k=k, weights=weights)
 
     @staticmethod
     def autocut_scores(scores: Sequence[float], threshold: float = 0.2) -> List[int]:
-        """Indexes to drop after the largest relative drop in ``scores``."""
         return autocut_scores(scores, threshold)
 
     # -- lifecycle ---------------------------------------------------------
 
     def flush(self) -> None:
-        """Force pending writes to storage. Writes are committed as they happen."""
-        with self.lock:
+        with self._rwlock.write_lock():
             if self.vector_store is not None:
                 self.vector_store.sync()
 
     def close(self) -> None:
-        """Close the files. A temporary database is deleted here."""
-        with self.lock:
+        with self._rwlock.write_lock():
             if self.vector_store is not None:
                 self.vector_store.close()
                 self.vector_store = None
+                self._vector_store_ref[0] = None
             self.metadata_store.close()
-            if self._cleanup is not None:
-                self._cleanup()  # removes the temporary directory, once
+            self._state = None
+            self._cleanup()
 
     def __enter__(self) -> "VectorDatabase":
         return self

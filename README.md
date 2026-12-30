@@ -7,7 +7,7 @@
 A vector database that does not keep its index in memory, with a built-in multilingual sentence encoder.
 
 * **Out of core.** Vectors live in a file and are streamed in fixed-size chunks. A 200k x 512 index is searched in ~38 ms, and a 1M x 512 index in ~191 ms, while the process holds a couple of hundred MB whatever the size. Nothing is rebuilt at startup.
-* **Light.** The only dependencies are NumPy, RapidFuzz and the encoder. No torch, no transformers, no FAISS. The encoder itself is ~33 MB and runs on CPU.
+* **Light.** The only dependencies are NumPy, RapidFuzz, `threadpoolctl`, and the encoder. No torch, no transformers, no FAISS. The encoder itself is ~33 MB and runs on CPU.
 * **Shared.** Several processes can open the same directory: the workers of a web server, or pods on one volume. There is no server to run.
 * **Simple.** Store vectors with metadata, filter with a MongoDB-like query language, and rerank with lexical signals.
 
@@ -106,17 +106,22 @@ Values are matched by type, so `5` and `"5"` are different. Supported operators:
 
 | operator | matches |
 | --- | --- |
-| `{"$eq": v}` / plain value | equal to `v` |
+| `{"$eq": v}` / plain value | equal to `v` (case-sensitive for strings) |
 | `{"$ne": v}` | not equal to `v`, including documents without the key |
-| `{"$gt": v}`, `{"$gte": v}`, `{"$lt": v}`, `{"$lte": v}` | ordered comparison (numbers, or strings against strings) |
-| `{"$in": [a, b]}` | equal to any listed value |
-| `{"$nin": [a, b]}` | equal to none of the listed values |
-| `{"$contains": v}` | list metadata containing `v`, or string metadata containing `v` as a substring |
+| `{"$ieq": v}`, `{"$ine": v}` | Unicode case-insensitive string equality / inequality |
+| `{"$gt": v}`, `{"$gte": v}`, `{"$lt": v}`, `{"$lte": v}` | ordered comparison (numbers, or case-sensitive strings against strings) |
+| `{"$igt": v}`, `{"$igte": v}`, `{"$ilt": v}`, `{"$ilte": v}` | Unicode case-insensitive ordered string comparison |
+| `{"$in": [a, b]}`, `{"$nin": [a, b]}` | equal / not equal to any listed value (case-sensitive for strings) |
+| `{"$iin": [a, b]}`, `{"$inin": [a, b]}` | Unicode case-insensitive membership / non-membership |
+| `{"$contains": v}` | case-sensitive exact list membership, or case-sensitive string substring |
+| `{"$icontains": v}` | Unicode case-insensitive list membership, or case-insensitive string substring |
 | `{"$exists": True/False}` | key present or absent |
 
-A condition may carry several operators, and all of them have to hold: `{"price": {"$gt": 1, "$lt": 10}}` is a range.
+You can also pass `"$case_sensitive": False` inside any condition dictionary (for example `{"name": {"$contains": "ação", "$case_sensitive": False}}` or `{"name": {"$eq": "apple", "$case_sensitive": False}}`) to toggle case sensitivity dynamically without changing operator names.
 
-List values are indexed element by element, so `{"tags": {"$contains": "work"}}` is an indexed lookup, not a scan. A key whose value is an empty list still counts as present for `$exists`.
+A condition may carry several operators, and all of them have to hold: `{"price": {"$gt": 1, "$lt": 10}}` is pushed into a single covering-index range scan.
+
+List values are indexed element by element, so `{"tags": {"$contains": "work"}}` and `{"tags": {"$icontains": "WORK"}}` are indexed lookups, not scans. A key whose value is an empty list still counts as present for `$exists`. Existing v1 databases automatically migrate their metadata index in bounded memory on first open.
 
 Two details worth knowing about ordering comparisons: they only compare values of the same kind, so `{"$gt": "a"}` never matches a number, a boolean or `null` stored under the same key; and they order numbers as 64-bit floats, so integers beyond 2^53 are compared by their nearest float.
 
@@ -204,7 +209,7 @@ Either one also corrects a database that was created with the wrong answer. If a
 
 **Set it yourself whenever you can.** Detection is a fallback, and the one case it cannot see is a volume that looks like an ordinary disk but is reachable from more than one machine.
 
-The volume must also support POSIX file locking, which is what serializes the writers. NFSv4 provides it; an NFSv3 export mounted with `nolock`, or any filesystem where `flock`/`fcntl` locks are ignored, cannot safely take concurrent writers from more than one node. If you cannot guarantee locking, keep writes on one pod and mount the volume read-only elsewhere.
+The volume must also support POSIX file locking, which is what serializes the writers. NFSv4 provides it; an NFSv3 export mounted with `nolock`, or any filesystem where `flock`/`fcntl` locks are ignored, cannot safely take concurrent writers from more than one node. If you cannot guarantee locking, keep writes on one pod and mount the volume read-only elsewhere (already-migrated v2 databases open read-only cleanly).
 
 ### **Updates and deletions**
 
@@ -298,7 +303,7 @@ Four reader threads and, where stated, one thread inserting 100-vector batches c
 | 4 readers + writer | 33.2 ms p50, 97 q/s, 1,312 writes/s | 208.3 ms p50, 17 q/s, 215 writes/s |
 | 4 readers + writer + deletes | 27.1 ms p50, 119 q/s, 693 writes/s | 164.0 ms p50, 23 q/s, 143 writes/s |
 
-**Reads do not scale across threads inside one process.** One lock covers a search, so four reader threads take about four times as long each and the throughput stays flat. This is deliberate — the lock is what keeps a search coherent while other threads write — and it is not a limit on the database, only on the process: several processes on the same directory read in parallel with no lock between them, which is exactly how a multi-worker web server or a set of pods uses it. Give each worker its own `VectorDatabase`.
+**Concurrent reads scale across both threads and processes.** Since v3.4, an intra-process readers-writer lock (`_RWLock`) and bounded SQLite/file-handle pools allow multiple reader threads on a single `VectorDatabase` instance to execute in parallel while writers take exclusive access. Individual searches also parallelise chunk scanning across `scan_threads` workers (default `max(1, os.cpu_count() // 2)`) within the fixed 8 MB buffer ceiling. Multi-process web servers and pods continue to share one directory with no lock between readers.
 
 #### Vector size
 
@@ -324,7 +329,7 @@ At 50,000 vectors, sweeping the dimension:
 
 (One run, so compare these three with each other rather than against the tables above — repeat runs on this machine vary by about 15%.)
 
-Quarter the file does not mean quarter the time. The scan multiplies straight out of the stored dtype, but anything that is not already `float32` still has to be widened, and NumPy's `float16` conversion is slow enough to cost more than the bytes it saves. **Choose a smaller dtype to fit more on disk, not to go faster** — and if you do, prefer `int8`, which is both smaller and quicker than `float16`.
+Since v3.4, `int8` and `float16` scans widen rows into L2-hot `float32` tiles (`np.copyto` + OpenBLAS SGEMV) across `scan_threads` workers within the same 8 MB buffer ceiling. As a result, **`int8` is both 4× smaller on disk and faster to search than `float32`** (especially on larger-than-RAM cold storage, where reading 4× fewer bytes from NVMe cuts cold latency by ~2.3× over `float32` and ~9.8× over v3.3 `int8`), and `float16` matches or beats `float32` while halving storage.
 
 #### Working out your own numbers
 
@@ -377,7 +382,8 @@ The precision is fixed when the database is created and is remembered on reopen.
 
 ```python
 db = VectorDatabase(path=None, dtype="float32", dimension=None,
-                    shared_storage=None, slot_reuse_delay=300.0, auto_compact=0.2)
+                    shared_storage=None, slot_reuse_delay=300.0,
+                    auto_compact=0.2, scan_threads=None)
 
 db.store_embedding(unique_id, embedding, metadata=None)
 db.store_embeddings_batch(unique_ids, embeddings, metadatas=None)
@@ -405,7 +411,7 @@ db.flush()                        # writes are committed as they happen
 db.close()                        # or use VectorDatabase(...) as a context manager
 ```
 
-`shared_storage` is detected from the filesystem when left out; `slot_reuse_delay` is how many seconds a deleted row slot is kept out of use; `auto_compact` is the share of unused slots that triggers compaction.
+`shared_storage` is detected from the filesystem when left out; `slot_reuse_delay` is how many seconds a deleted row slot is kept out of use; `auto_compact` is the share of unused slots that triggers compaction; `scan_threads` sets worker threads for parallel chunked scans within the fixed 8 MB buffer ceiling (defaults to `max(1, os.cpu_count() // 2)`).
 
 Ids may be any JSON-encodable value: integers, strings, floats or booleans. A database instance is safe to share between threads.
 

@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=61.0"]
+requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "minivectordb-ooc"
-version = "3.3.0"
+version = "3.4.0"
 authors = [
   { name="Carlo Moro", email="cnmoro@gmail.com" },
 ]

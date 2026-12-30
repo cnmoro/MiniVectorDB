@@ -1,79 +1,130 @@
-"""SQLite-backed metadata storage and filtering.
+"""SQLite-backed metadata storage, auto-migrating v2 covering index, and filtering.
 
 Identifiers, metadata documents and the inverted index all live in a single
-SQLite file, so metadata never has to be held in memory. Filters are resolved
-to row numbers by indexed queries and combined with set algebra.
+SQLite file, so metadata never has to be held in memory. Covering indexes
+answer equality, numeric ranges, list membership, and both case-sensitive and
+Unicode case-insensitive string queries directly from the index B-trees.
 
-SQLite is also what makes several processes able to share one database
-directory: row slots are handed out inside a write transaction, so its file
-locking serializes writers without any lock of our own.
+Large filters and compaction never materialize all rows in memory: negated
+filters stay inverted as exclusion sets, oversized filter predicates fall back
+to chunk-scoped range queries using ``meta_index_row``, and compaction streams
+B-tree edge batches.
 """
 from __future__ import annotations
 
 import functools
 import json
+import math
 import os
+import queue
 import sqlite3
 import threading
 import weakref
 from contextlib import contextmanager
-from typing import Any, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from dataclasses import dataclass
+from operator import itemgetter
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional, Sequence, Tuple
+from urllib.parse import quote as url_quote
 
 import numpy as np
 
-SCHEMA = """
+SCHEMA_VERSION = 2
+
+#: Value kind codes stored in ``meta_index.kind``.
+KIND_JSON_SCALAR = 0
+KIND_STR_SCALAR = 1
+KIND_JSON_LIST = 2
+KIND_STR_LIST = 3
+
+BASE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS entries (
     row INTEGER PRIMARY KEY,
     uid TEXT NOT NULL UNIQUE,
     meta TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS free_rows (row INTEGER PRIMARY KEY, freed_at REAL NOT NULL DEFAULT 0);
+CREATE INDEX IF NOT EXISTS free_rows_freed_at ON free_rows (freed_at, row);
+"""
+
+META_INDEX_V2_TABLE = """
 CREATE TABLE IF NOT EXISTS meta_index (
     key TEXT NOT NULL,
+    kind INTEGER NOT NULL DEFAULT 0,
     value TEXT,
+    value_ci TEXT,
     num REAL,
     row INTEGER NOT NULL
 );
-CREATE TABLE IF NOT EXISTS free_rows (row INTEGER PRIMARY KEY, freed_at REAL NOT NULL DEFAULT 0);
-CREATE INDEX IF NOT EXISTS meta_index_kv ON meta_index (key, value);
-CREATE INDEX IF NOT EXISTS meta_index_kn ON meta_index (key, num);
-CREATE INDEX IF NOT EXISTS meta_index_row ON meta_index (row);
 """
 
-#: Filesystems that only one machine can mount, and where SQLite's
-#: write-ahead log is therefore safe. Anything else -- a network filesystem, a
-#: FUSE driver, a volume type not listed here -- is assumed to be reachable
-#: from more than one machine, because guessing "local" is the answer that
-#: corrupts data when it is wrong. Storage drivers report names this list
-#: cannot hope to enumerate, so the unknown case has to be the safe one.
+META_INDEX_V2_INDEXES = """
+CREATE INDEX IF NOT EXISTS meta_index_kv ON meta_index (key, kind, value, row);
+CREATE INDEX IF NOT EXISTS meta_index_kci ON meta_index (key, kind, value_ci, row) WHERE value_ci IS NOT NULL;
+CREATE INDEX IF NOT EXISTS meta_index_kn ON meta_index (key, kind, num, row) WHERE num IS NOT NULL;
+CREATE INDEX IF NOT EXISTS meta_index_row ON meta_index (row, key);
+CREATE INDEX IF NOT EXISTS free_rows_freed_at ON free_rows (freed_at, row);
+"""
+
+#: Bounded SQLite page cache per pooled connection (16 MiB) for OOC predictability.
+SQLITE_CACHE_KB = -16000
+
+#: Maximum idle read connections kept in the bounded reader pool.
+MAX_READ_POOL = max(8, (os.cpu_count() or 4))
+
+#: Maximum row IDs materialized in RAM for a single filter before switching
+#: to chunk-scoped O(chunk_rows) streaming evaluation (250k int64 = 2 MiB).
+FILTER_RAM_ROWS = 250_000
+
+#: Rows migrated per page when auto-upgrading a v1 database to v2 (O(1) RAM).
+MIGRATE_PAGE_SIZE = 5000
+
+#: SQLite expression returning current Unix timestamp with millisecond precision.
+_NOW_SQL = "(julianday('now') - 2440587.5) * 86400.0"
+
 LOCAL_FILESYSTEMS = frozenset({
     "apfs", "bcachefs", "btrfs", "exfat", "ext2", "ext3", "ext4", "f2fs",
     "hfs", "hfsplus", "jfs", "msdos", "nilfs2", "ntfs", "ntfs3", "overlay",
     "ramfs", "reiserfs", "tmpfs", "ufs", "vfat", "xfs", "zfs",
 })
 
-#: Environment variable that overrides the detection, for deployments where
-#: the application code cannot be changed.
 SHARED_STORAGE_VARIABLE = "MINIVECTORDB_SHARED_STORAGE"
 
 _TRUE = frozenset({"1", "true", "yes", "on"})
 _FALSE = frozenset({"0", "false", "no", "off"})
 
-#: How long a writer waits for another process to release the database lock.
 BUSY_TIMEOUT_SECONDS = 30.0
-
-#: How long a freed row slot is left alone before another insertion may claim
-#: it. A search that is already reading the file has to finish within this
-#: time, or it could score a slot that has been given to a different vector.
 SLOT_REUSE_DELAY_SECONDS = 300.0
 
-OPERATORS = ("$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$contains", "$exists")
+OPERATORS = (
+    "$eq", "$ne",
+    "$ieq", "$ine",
+    "$gt", "$gte", "$lt", "$lte",
+    "$igt", "$igte", "$ilt", "$ilte",
+    "$in", "$nin",
+    "$iin", "$inin",
+    "$contains", "$icontains",
+    "$exists",
+    "$case_sensitive",
+)
 
 _COMPARISONS = {"$gt": ">", "$gte": ">=", "$lt": "<", "$lte": "<="}
+_CI_COMPARISONS = {"$igt": ">", "$igte": ">=", "$ilt": "<", "$ilte": "<="}
+_CASE_INSENSITIVE_MAP = {
+    "$eq": "$ieq",
+    "$ne": "$ine",
+    "$gt": "$igt",
+    "$gte": "$igte",
+    "$lt": "$ilt",
+    "$lte": "$ilte",
+    "$in": "$iin",
+    "$nin": "$inin",
+    "$contains": "$icontains",
+}
 
 
 def synchronized(method):
-    """Serialize connection use, so threads never interleave statements."""
+    """Serialize write-connection use, so threads never interleave statements."""
 
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
@@ -85,8 +136,23 @@ def synchronized(method):
 
 def encode(value: Any) -> str:
     """JSON-encode a value so equality and ordering are type-aware."""
-    if isinstance(value, float) and value == 0.0:
-        value = 0.0  # -0.0 and 0.0 are the same number; keep one spelling
+    t = type(value)
+    if t is int:
+        return str(value)
+    if t is str:
+        if value.isascii() and '"' not in value and "\\" not in value and value.isprintable():
+            return f'"{value}"'
+        return json.dumps(value, ensure_ascii=False)
+    if isinstance(value, float):
+        if value == 0.0:
+            return "0.0"  # -0.0 and 0.0 (including float subclasses) keep one spelling
+        if t is float and math.isfinite(value):
+            return repr(value)
+        return json.dumps(float(value))
+    if t is bool:
+        return "true" if value else "false"
+    if value is None:
+        return "null"
     try:
         return json.dumps(value, sort_keys=True, ensure_ascii=False)
     except TypeError as error:
@@ -100,9 +166,19 @@ def decode(value: str) -> Any:
 
 
 def _numeric(value: Any) -> Optional[float]:
+    """Convert numeric values to IEEE-754 float64 for SQLite ``REAL`` ordering.
+
+    Preserves ``+inf``/``-inf`` (natively ordered by SQLite's ``REAL`` B-tree)
+    and clamps huge overflowing integers to ``±inf`` (consistent with float64
+    ordering). Returns ``None`` for booleans, non-numbers, and ``NaN``.
+    """
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return float(value)
+    try:
+        f = float(value)
+    except OverflowError:
+        return float("inf") if value > 0 else float("-inf")
+    return None if math.isnan(f) else f
 
 
 def filesystem_type(path: str) -> str:
@@ -138,14 +214,7 @@ def environment_override() -> Optional[bool]:
 
 
 def is_network_storage(path: str) -> bool:
-    """Whether ``path`` may be reachable from more than one machine.
-
-    A filesystem is treated as local only when it is one that a single
-    machine mounts on its own disks. A mount this cannot identify -- a CSI
-    driver with a name of its own, a FUSE volume, anything on a system
-    without ``/proc`` mount information to read -- counts as shared, so the
-    cost of not knowing is some write speed rather than a corrupt database.
-    """
+    """Whether ``path`` may be reachable from more than one machine."""
     filesystem = filesystem_type(path)
     if not filesystem:
         return not _looks_like_a_single_machine()
@@ -153,133 +222,511 @@ def is_network_storage(path: str) -> bool:
 
 
 def _looks_like_a_single_machine() -> bool:
-    """Whether a path of unknown filesystem is worth treating as local.
-
-    Mount information can only be read on Linux, which is where shared
-    volumes are deployed. On a developer machine running macOS or Windows
-    there is nothing to read and no cluster either.
-    """
     return not os.path.exists("/proc/self/mountinfo")
 
 
-class MetadataStore:
-    """Row identifiers, metadata documents and the metadata inverted index.
+class _OversizedResult(Exception):
+    """Internal signal when a bounded filter query exceeds ``FILTER_RAM_ROWS``."""
 
-    The connection belongs to the process that opened it. After a fork the
-    child reconnects on first use, so a database opened before ``fork()`` (a
-    preloading web server, for example) stays safe to use in the workers.
-    """
+
+@dataclass
+class _RowSet:
+    """Compact signed row set: ``negated=False`` means include, ``True`` means exclude."""
+
+    rows: np.ndarray
+    negated: bool = False
+
+
+@dataclass
+class FilterPlan:
+    """Bounded-memory plan for applying metadata filters to a vector scan."""
+
+    mode: str
+    rows: Optional[np.ndarray] = None
+    chunk_mask: Optional[Callable[[int, int], np.ndarray]] = None
+
+
+def _intersect_sets(a: _RowSet, b: _RowSet, limit: Optional[int] = FILTER_RAM_ROWS) -> _RowSet:
+    if not a.negated and not b.negated:
+        return _RowSet(np.intersect1d(a.rows, b.rows, assume_unique=True), False)
+    if not a.negated and b.negated:
+        return _RowSet(np.setdiff1d(a.rows, b.rows, assume_unique=True), False)
+    if a.negated and not b.negated:
+        return _RowSet(np.setdiff1d(b.rows, a.rows, assume_unique=True), False)
+    merged = np.union1d(a.rows, b.rows)
+    if limit is not None and merged.size > limit:
+        raise _OversizedResult()
+    return _RowSet(merged, True)
+
+
+def _union_sets(a: _RowSet, b: _RowSet, limit: Optional[int] = FILTER_RAM_ROWS) -> _RowSet:
+    if not a.negated and not b.negated:
+        merged = np.union1d(a.rows, b.rows)
+        if limit is not None and merged.size > limit:
+            raise _OversizedResult()
+        return _RowSet(merged, False)
+    if a.negated and not b.negated:
+        return _RowSet(np.setdiff1d(a.rows, b.rows, assume_unique=True), True)
+    if not a.negated and b.negated:
+        return _RowSet(np.setdiff1d(b.rows, a.rows, assume_unique=True), True)
+    return _RowSet(np.intersect1d(a.rows, b.rows, assume_unique=True), True)
+
+
+def _as_clauses(filters: Any) -> List[Dict[str, Any]]:
+    """Validate and normalize a dict / list of dicts / ``None`` into non-empty dicts."""
+    if filters is None:
+        return []
+    if isinstance(filters, dict):
+        return [filters] if filters else []
+    if isinstance(filters, (list, tuple)):
+        clauses: List[Dict[str, Any]] = []
+        for item in filters:
+            if not isinstance(item, dict):
+                raise ValueError(
+                    f"Filter clauses must be dictionaries, got {type(item).__name__}."
+                )
+            if item:
+                clauses.append(item)
+        return clauses
+    raise ValueError(
+        f"Filters must be a dictionary, a list of dictionaries, or None; got {type(filters).__name__}."
+    )
+
+
+def validate_filter_tree(metadata_filter: Any, exclude_filter: Any, or_filters: Any) -> None:
+    """Validate filter structure, keys, operators, and operand types eagerly."""
+    for group in (metadata_filter, or_filters, exclude_filter):
+        for clause in _as_clauses(group):
+            for key, condition in clause.items():
+                if not isinstance(key, str):
+                    raise ValueError(f"Filter keys must be strings, got {type(key).__name__}.")
+                if not isinstance(condition, dict):
+                    if not isinstance(condition, str):
+                        encode(condition)
+                    continue
+                if not condition:
+                    raise ValueError(f"Empty operator document for key {key!r}.")
+                has_op = False
+                for op, operand in condition.items():
+                    if op == "$case_sensitive":
+                        if not isinstance(operand, bool):
+                            raise ValueError(
+                                f"$case_sensitive must be a bool, got {type(operand).__name__}."
+                            )
+                    else:
+                        if op not in OPERATORS:
+                            raise ValueError(
+                                f"Invalid operator: {op}. Expected one of {', '.join(OPERATORS)}"
+                            )
+                        has_op = True
+                        if op == "$exists":
+                            if not isinstance(operand, bool):
+                                raise ValueError(
+                                    f"$exists operand must be a bool, got {type(operand).__name__}."
+                                )
+                        elif op in ("$in", "$nin", "$iin", "$inin"):
+                            items = operand if isinstance(operand, (list, tuple, set)) else [operand]
+                            for v in items:
+                                if not isinstance(v, str):
+                                    encode(v)
+                        else:
+                            if not isinstance(operand, str):
+                                encode(operand)
+                if not has_op:
+                    raise ValueError(f"Empty operator document for key {key!r}.")
+
+
+def _sqlite_ro_uri(path: str) -> str:
+    """Build an RFC-compliant SQLite read-only file URI so reads never create deleted files."""
+    abs_path = os.path.abspath(path).replace("\\", "/")
+    if not abs_path.startswith("/"):
+        abs_path = "/" + abs_path
+    return f"file:{url_quote(abs_path, safe='/:')}?mode=ro"
+
+
+def _close_pool_and_conns(conns: List[sqlite3.Connection], rpool: queue.LifoQueue) -> None:
+    while True:
+        try:
+            c = rpool.get_nowait()
+        except queue.Empty:
+            break
+        try:
+            c.close()
+        except sqlite3.Error:  # pragma: no cover
+            pass
+    for c in conns:
+        try:
+            c.close()
+        except sqlite3.Error:  # pragma: no cover
+            pass
+    conns.clear()
+
+
+class MetadataStore:
+    """Row identifiers, metadata documents and the v2 covering metadata index."""
 
     def __init__(self, path: str, shared_storage: Optional[bool] = None):
         self.path = path
         self.lock = threading.RLock()
+        self._version_lock = threading.Lock()
+        self._pool_lock = threading.Lock()
         self._requested_shared = environment_override() if shared_storage is None else shared_storage
         self.shared_storage = False
         self.journal_mode = "DELETE"
         self._local_version = 0
         self._pid = os.getpid()
+        self._closed = False
+        self._in_tx = threading.local()
+        self._read_pool: queue.LifoQueue = queue.LifoQueue(maxsize=MAX_READ_POOL)
+
         self._conn = self._connect()
-        # Close the connection even if the database is dropped without being
-        # closed. The list is what the finalizer sees, so it can be repointed
-        # after a fork without the finalizer holding on to this object.
-        self._open_connections = [self._conn]
-        weakref.finalize(self, _close_all, self._open_connections)
+        try:
+            self._version_conn = self._open_raw_connection(cache_kb=-64, read_only=True)
+        except BaseException:
+            self._conn.close()
+            raise
+        self._open_connections: List[sqlite3.Connection] = [self._conn, self._version_conn]
+        self._finalizer = weakref.finalize(
+            self, _close_pool_and_conns, self._open_connections, self._read_pool
+        )
+
+    def _open_raw_connection(
+        self, cache_kb: int = SQLITE_CACHE_KB, *, read_only: bool = False
+    ) -> sqlite3.Connection:
+        if read_only:
+            connection = sqlite3.connect(
+                _sqlite_ro_uri(self.path),
+                uri=True,
+                check_same_thread=False,
+                timeout=BUSY_TIMEOUT_SECONDS,
+                isolation_level=None,
+            )
+        else:
+            connection = sqlite3.connect(
+                self.path,
+                check_same_thread=False,
+                timeout=BUSY_TIMEOUT_SECONDS,
+                isolation_level=None,
+            )
+        try:
+            connection.execute(f"PRAGMA busy_timeout = {int(BUSY_TIMEOUT_SECONDS * 1000)}")
+            connection.execute(f"PRAGMA cache_size = {cache_kb}")
+            connection.execute("PRAGMA temp_store = MEMORY")
+            return connection
+        except BaseException:
+            connection.close()
+            raise
 
     def _connect(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(
-            self.path,
-            check_same_thread=False,
-            timeout=BUSY_TIMEOUT_SECONDS,
-            isolation_level=None,  # transactions are opened explicitly
-        )
-        connection.execute(f"PRAGMA busy_timeout = {int(BUSY_TIMEOUT_SECONDS * 1000)}")
-        connection.executescript(SCHEMA)
-        self._agree_on_storage_mode(connection)
+        connection = self._open_raw_connection()
         try:
-            # Changing the mode needs every other connection to be closed.
-            connection.execute(f"PRAGMA journal_mode = {self.journal_mode}")
-        except sqlite3.OperationalError:
-            pass  # someone else is using the database; the mode is checked below
-        connection.execute("PRAGMA synchronous = FULL" if self.shared_storage else "PRAGMA synchronous = NORMAL")
+            # 1. Determine storage mode & enforce journal/WAL safety BEFORE ANY WRITES.
+            has_config = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'config'"
+            ).fetchone()
+            stored_shared: Optional[bool] = None
+            if has_config:
+                row = connection.execute(
+                    "SELECT value FROM config WHERE key = 'shared_storage'"
+                ).fetchone()
+                stored_shared = decode(row[0]) if row else None
 
-        self.journal_mode = connection.execute("PRAGMA journal_mode").fetchone()[0].upper()
-        if self.shared_storage and self.journal_mode == "WAL":
+            if self._requested_shared is not None:
+                self.shared_storage = self._requested_shared
+            elif stored_shared is not None:
+                self.shared_storage = stored_shared
+            else:
+                self.shared_storage = is_network_storage(os.path.dirname(self.path) or ".")
+
+            desired_mode = "TRUNCATE" if self.shared_storage else "WAL"
+            try:
+                connection.execute(f"PRAGMA journal_mode = {desired_mode}")
+            except sqlite3.OperationalError:
+                pass  # held by another connection or read-only mount; checked below
+            try:
+                connection.execute(
+                    "PRAGMA synchronous = FULL" if self.shared_storage else "PRAGMA synchronous = NORMAL"
+                )
+            except sqlite3.OperationalError:
+                pass
+            self.journal_mode = connection.execute("PRAGMA journal_mode").fetchone()[0].upper()
+            if self.shared_storage and self.journal_mode == "WAL":
+                raise RuntimeError(
+                    f"{self.path} is on shared storage but is open in write-ahead log mode, "
+                    "which does not work between machines. Close every process using this "
+                    "database, then open it again."
+                )
+
+            # 2. Safe to create/auto-migrate schema & record shared_storage now.
+            self._init_or_migrate_schema(connection, stored_shared)
+            return connection
+        except BaseException:
             connection.close()
-            raise RuntimeError(
-                f"{self.path} is on shared storage but is open in write-ahead log mode, "
-                "which does not work between machines. Close every process using this "
-                "database, then open it again."
-            )
-        return connection
+            raise
 
-    def _agree_on_storage_mode(self, connection: sqlite3.Connection) -> None:
-        """Settle whether this database is on shared storage, once, for everyone.
+    def _init_or_migrate_schema(
+        self, connection: sqlite3.Connection, stored_shared: Optional[bool]
+    ) -> None:
+        """Create v2 tables on a new DB, or auto-migrate a v1 DB in O(1) RAM."""
+        has_config = connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'config'"
+        ).fetchone()
+        if has_config:
+            ver_row = connection.execute(
+                "SELECT value FROM config WHERE key = 'schema_version'"
+            ).fetchone()
+            if ver_row is not None:
+                ver = decode(ver_row[0])
+                if ver > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"{self.path} uses schema version {ver}, which is newer than "
+                        f"supported version {SCHEMA_VERSION}. Upgrade minivectordb-ooc."
+                    )
+                if ver == SCHEMA_VERSION and stored_shared == self.shared_storage:
+                    return
 
-        Processes sharing a database must journal the same way, so the answer
-        is recorded in the database itself. Detection only fills it in the
-        first time; an explicit argument or the environment variable can
-        correct a database that was created with the wrong answer.
-        """
-        row = connection.execute("SELECT value FROM config WHERE key = 'shared_storage'").fetchone()
-        stored = decode(row[0]) if row else None
+        connection.execute("BEGIN IMMEDIATE")
+        try:
+            for stmt in BASE_SCHEMA.strip().split(";"):
+                s = stmt.strip()
+                if s:
+                    connection.execute(s)
 
-        if self._requested_shared is not None:
-            self.shared_storage = self._requested_shared
-        elif stored is not None:
-            self.shared_storage = stored
-        else:
-            self.shared_storage = is_network_storage(os.path.dirname(self.path) or ".")
+            cur_shared_row = connection.execute(
+                "SELECT value FROM config WHERE key = 'shared_storage'"
+            ).fetchone()
+            cur_shared = decode(cur_shared_row[0]) if cur_shared_row else None
+            if self._requested_shared is None and cur_shared is not None:
+                self.shared_storage = cur_shared
+            elif cur_shared != self.shared_storage:
+                connection.execute(
+                    "INSERT INTO config (key, value) VALUES ('shared_storage', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (encode(self.shared_storage),),
+                )
 
-        if stored != self.shared_storage:
-            connection.execute(
-                "INSERT INTO config (key, value) VALUES ('shared_storage', ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (encode(self.shared_storage),),
-            )
-        # A write-ahead log is faster but is confined to one machine.
-        self.journal_mode = "TRUNCATE" if self.shared_storage else "WAL"
+            ver_row = connection.execute(
+                "SELECT value FROM config WHERE key = 'schema_version'"
+            ).fetchone()
+            cur_ver = decode(ver_row[0]) if ver_row is not None else None
+            if cur_ver is not None and cur_ver > SCHEMA_VERSION:
+                raise RuntimeError(
+                    f"{self.path} uses schema version {cur_ver}, which is newer than "
+                    f"supported version {SCHEMA_VERSION}. Upgrade minivectordb-ooc."
+                )
+
+            if cur_ver != SCHEMA_VERSION:
+                has_meta_index = connection.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'meta_index'"
+                ).fetchone()
+                cols = (
+                    {r[1] for r in connection.execute("PRAGMA table_info(meta_index)")}
+                    if has_meta_index
+                    else set()
+                )
+                needs_rebuild = has_meta_index is not None and not {"kind", "value_ci"}.issubset(cols)
+                if needs_rebuild:
+                    connection.execute("DROP TABLE meta_index")
+                if not has_meta_index or needs_rebuild:
+                    connection.execute(META_INDEX_V2_TABLE.strip().rstrip(";"))
+
+                if needs_rebuild:
+                    last_row: Optional[int] = None
+                    while True:
+                        if last_row is None:
+                            page = connection.execute(
+                                "SELECT row, meta FROM entries ORDER BY row ASC LIMIT ?",
+                                (MIGRATE_PAGE_SIZE,),
+                            ).fetchall()
+                        else:
+                            page = connection.execute(
+                                "SELECT row, meta FROM entries WHERE row > ? ORDER BY row ASC LIMIT ?",
+                                (last_row, MIGRATE_PAGE_SIZE),
+                            ).fetchall()
+                        if not page:
+                            break
+                        decoded_page = [(r, decode(m)) for r, m in page]
+                        idx_rows = _index_rows(decoded_page)
+                        if idx_rows:
+                            connection.executemany(
+                                "INSERT INTO meta_index (key, kind, value, value_ci, num, row) "
+                                "VALUES (?, ?, ?, ?, ?, ?)",
+                                idx_rows,
+                            )
+                        last_row = page[-1][0]
+
+                # Drop all legacy index names before recreating v2 covering indexes.
+                for idx_name in ("meta_index_kv", "meta_index_kci", "meta_index_kn", "meta_index_row"):
+                    connection.execute(f"DROP INDEX IF EXISTS {idx_name}")
+                for stmt in META_INDEX_V2_INDEXES.strip().split(";"):
+                    s = stmt.strip()
+                    if s:
+                        connection.execute(s)
+
+                connection.execute(
+                    "INSERT INTO config (key, value) VALUES ('schema_version', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (encode(SCHEMA_VERSION),),
+                )
+
+            connection.execute("COMMIT")
+        except BaseException:
+            if connection.in_transaction:
+                connection.execute("ROLLBACK")
+            raise
+
+    def _reset_after_fork_locked(self) -> None:
+        """Reconnect cleanly in a forked child, updating ``self._pid`` LAST."""
+        if self._closed:
+            self._pid = os.getpid()
+            return
+        new_conn = self._connect()
+        try:
+            new_vconn = self._open_raw_connection(cache_kb=-64, read_only=True)
+        except BaseException:
+            new_conn.close()
+            raise
+        new_pool: queue.LifoQueue = queue.LifoQueue(maxsize=MAX_READ_POOL)
+
+        self._local_version = 0
+        self._in_tx = threading.local()
+        self._read_pool = new_pool
+        self._conn = new_conn
+        self._version_conn = new_vconn
+        self._open_connections[:] = [new_conn, new_vconn]
+        self._finalizer.detach()
+        self._finalizer = weakref.finalize(
+            self, _close_pool_and_conns, self._open_connections, self._read_pool
+        )
+        # Update _pid LAST so racing child threads cannot observe half-reset handles.
+        self._pid = os.getpid()
 
     @property
     def conn(self) -> sqlite3.Connection:
-        """The connection, reopened if this process inherited it from a fork."""
+        """The write connection, reopened if this process inherited it from a fork."""
         if os.getpid() != self._pid:
-            self._pid = os.getpid()
-            self._local_version = 0
-            self._conn.close()  # only drops this process's handle, not the parent's
-            self._conn = self._connect()
-            self._open_connections[:] = [self._conn]
+            with self.lock, self._version_lock, self._pool_lock:
+                if os.getpid() != self._pid:
+                    self._reset_after_fork_locked()
         return self._conn
+
+    @contextmanager
+    def _checkout_read_conn(self) -> Iterator[sqlite3.Connection]:
+        """Borrow an isolated read-only connection from the bounded pool."""
+        _ = self.conn  # handle fork first
+        if getattr(self._in_tx, "depth", 0) > 0:
+            yield self._conn
+            return
+
+        active = getattr(self._in_tx, "read_conn", None)
+        if active is not None:
+            yield active
+            return
+
+        with self._pool_lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed MetadataStore.")
+        conn: Optional[sqlite3.Connection] = None
+        try:
+            conn = self._read_pool.get_nowait()
+        except queue.Empty:
+            conn = self._open_raw_connection(read_only=True)
+            with self._pool_lock:
+                if self._closed:
+                    conn.close()
+                    raise sqlite3.ProgrammingError("Cannot operate on a closed MetadataStore.")
+
+        self._in_tx.read_conn = conn
+        try:
+            yield conn
+        finally:
+            self._in_tx.read_conn = None
+            # Never return a connection with an open transaction back to the pool.
+            if conn.in_transaction:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            returned = False
+            if not conn.in_transaction:
+                with self._pool_lock:
+                    if not self._closed:
+                        try:
+                            self._read_pool.put_nowait(conn)
+                            returned = True
+                        except queue.Full:
+                            pass
+            if not returned:
+                try:
+                    conn.close()
+                except sqlite3.Error:  # pragma: no cover
+                    pass
+
+    @contextmanager
+    def read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        """Hold a consistent SQLite ``BEGIN DEFERRED`` read snapshot on one connection."""
+        with self._checkout_read_conn() as c:
+            if getattr(self._in_tx, "depth", 0) > 0 or c.in_transaction:
+                yield c
+                return
+            c.execute("BEGIN DEFERRED")
+            try:
+                yield c
+            finally:
+                if c.in_transaction:
+                    c.execute("ROLLBACK")
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:
         """Hold the cross-process write lock for the duration of the block."""
         with self.lock:
             connection = self.conn
-            connection.execute("BEGIN IMMEDIATE")  # waits for other processes
+            depth = getattr(self._in_tx, "depth", 0)
+            if depth == 0:
+                connection.execute("BEGIN IMMEDIATE")
+            else:
+                connection.execute(f"SAVEPOINT sp_{depth}")
+            self._in_tx.depth = depth + 1
             try:
                 yield connection
             except BaseException:
-                connection.execute("ROLLBACK")
+                self._in_tx.depth = depth
+                if depth == 0:
+                    if connection.in_transaction:
+                        connection.execute("ROLLBACK")
+                else:
+                    if connection.in_transaction:
+                        connection.execute(f"ROLLBACK TO SAVEPOINT sp_{depth}")
+                        connection.execute(f"RELEASE SAVEPOINT sp_{depth}")
                 raise
             else:
-                connection.execute("COMMIT")
-                self._local_version += 1
+                self._in_tx.depth = depth
+                if depth == 0:
+                    try:
+                        connection.execute("COMMIT")
+                    except BaseException:
+                        if connection.in_transaction:
+                            connection.execute("ROLLBACK")
+                        raise
+                    self._local_version += 1
+                else:
+                    connection.execute(f"RELEASE SAVEPOINT sp_{depth}")
 
     def version(self) -> Tuple[int, int]:
-        """A value that changes whenever this or another process writes.
-
-        ``PRAGMA data_version`` only reports commits from other connections,
-        so our own writes are counted separately.
-        """
-        with self.lock:
-            return self.conn.execute("PRAGMA data_version").fetchone()[0], self._local_version
+        """Process-wide consistent version tuple ``(data_version, local_version)``."""
+        _ = self.conn  # handle fork first
+        with self._version_lock:
+            if self._closed:
+                raise sqlite3.ProgrammingError("Cannot operate on a closed MetadataStore.")
+            dv = self._version_conn.execute("PRAGMA data_version").fetchone()[0]
+            return dv, self._local_version
 
     # -- config ------------------------------------------------------------
 
-    @synchronized
     def get_config(self, key: str) -> Optional[Any]:
-        row = self.conn.execute("SELECT value FROM config WHERE key = ?", (key,)).fetchone()
-        return decode(row[0]) if row else None
+        with self._checkout_read_conn() as c:
+            row = c.execute("SELECT value FROM config WHERE key = ?", (key,)).fetchone()
+            return decode(row[0]) if row else None
 
     @synchronized
     def set_config(self, key: str, value: Any) -> None:
@@ -289,106 +736,124 @@ class MetadataStore:
             (key, encode(value)),
         )
 
+    @synchronized
+    def set_config_if_absent(self, key: str, value: Any) -> Any:
+        """Set ``key`` only if absent, returning the winning value in the DB."""
+        self.conn.execute(
+            "INSERT OR IGNORE INTO config (key, value) VALUES (?, ?)",
+            (key, encode(value)),
+        )
+        row = self.conn.execute("SELECT value FROM config WHERE key = ?", (key,)).fetchone()
+        return decode(row[0])
+
     # -- rows --------------------------------------------------------------
 
-    @synchronized
     def count(self) -> int:
-        return self.conn.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
+        with self._checkout_read_conn() as c:
+            return c.execute("SELECT COUNT(*) FROM entries").fetchone()[0]
 
-    @synchronized
     def row_bound(self) -> int:
         """One past the highest row ever allocated."""
         return self.get_config("row_bound") or 0
 
     @synchronized
     def allocate_rows(self, count: int, reuse_delay: float = SLOT_REUSE_DELAY_SECONDS) -> List[int]:
-        """Hand out row slots, reusing slots freed long enough ago first."""
+        """Hand out row slots, reusing eligible slots via ``free_rows_freed_at`` index."""
         reused = [
             r
             for (r,) in self.conn.execute(
-                "SELECT row FROM free_rows WHERE freed_at <= strftime('%s', 'now') - ? LIMIT ?",
-                (reuse_delay, count),
+                f"SELECT row FROM free_rows WHERE freed_at <= {_NOW_SQL} - ? ORDER BY freed_at ASC, row ASC LIMIT ?",
+                (float(reuse_delay), count),
             )
         ]
         if reused:
-            self.conn.executemany("DELETE FROM free_rows WHERE row = ?", [(r,) for r in reused])
+            for chunk in _chunks(reused, 512):
+                placeholders = ",".join("?" * len(chunk))
+                self.conn.execute(f"DELETE FROM free_rows WHERE row IN ({placeholders})", chunk)
         bound = self.row_bound()
         fresh = list(range(bound, bound + count - len(reused)))
         if fresh:
             self.set_config("row_bound", fresh[-1] + 1)
         return reused + fresh
 
-    @synchronized
     def contains(self, uid: Any) -> bool:
-        return self.conn.execute("SELECT 1 FROM entries WHERE uid = ?", (encode(uid),)).fetchone() is not None
+        with self._checkout_read_conn() as c:
+            return c.execute("SELECT 1 FROM entries WHERE uid = ?", (encode(uid),)).fetchone() is not None
 
-    @synchronized
-    def existing_uids(self, uids: Sequence[Any]) -> set:
-        """Which of these ids already exist, as their encoded form.
-
-        Encoded rather than decoded: an id may be a list, which cannot go in
-        a set, and two ids are the same id exactly when they encode alike.
-        """
+    def existing_uids(self, uids: Sequence[Any], *, pre_encoded: bool = False) -> set:
         found = set()
-        for chunk in _chunks(list(uids), 512):
-            placeholders = ",".join("?" * len(chunk))
-            rows = self.conn.execute(
-                f"SELECT uid FROM entries WHERE uid IN ({placeholders})", [encode(u) for u in chunk]
-            )
-            found.update(r[0] for r in rows)
+        encoded_list = list(uids) if pre_encoded else [encode(u) for u in uids]
+        with self._checkout_read_conn() as c:
+            for chunk in _chunks(encoded_list, 512):
+                placeholders = ",".join("?" * len(chunk))
+                rows = c.execute(f"SELECT uid FROM entries WHERE uid IN ({placeholders})", chunk)
+                found.update(r[0] for r in rows)
         return found
 
-    @synchronized
     def row_for(self, uid: Any) -> Optional[int]:
-        row = self.conn.execute("SELECT row FROM entries WHERE uid = ?", (encode(uid),)).fetchone()
-        return row[0] if row else None
+        with self._checkout_read_conn() as c:
+            row = c.execute("SELECT row FROM entries WHERE uid = ?", (encode(uid),)).fetchone()
+            return row[0] if row else None
 
     @synchronized
-    def add(self, records: Sequence[Tuple[int, Any, Dict[str, Any]]]) -> None:
-        """Insert ``(row, uid, metadata)`` records and index their metadata."""
-        try:
-            self.conn.executemany(
-                "INSERT INTO entries (row, uid, meta) VALUES (?, ?, ?)",
-                [(row, encode(uid), encode(meta)) for row, uid, meta in records],
-            )
-        except sqlite3.IntegrityError as error:
-            # Two ids that encode alike are the same id, a tuple and a list of
-            # the same items among them.
-            clashing = self.existing_uids([uid for _, uid, _ in records])
-            raise ValueError(
-                f"Unique ID already exists: {sorted(clashing)[0] if clashing else error}"
-            ) from error
-        index_rows = _index_rows([(row, meta) for row, _, meta in records])
-        if index_rows:
-            self.conn.executemany(
-                "INSERT INTO meta_index (key, value, num, row) VALUES (?, ?, ?, ?)", index_rows
-            )
+    def add(
+        self,
+        records: Sequence[Tuple[int, Any, Dict[str, Any]]],
+        *,
+        pre_encoded_uids: Optional[Sequence[str]] = None,
+    ) -> None:
+        """Insert ``(row, uid, metadata)`` records and index their metadata in bounded chunks."""
+        batch_size = 5000
+        total = len(records)
+        for start in range(0, total, batch_size):
+            end = min(start + batch_size, total)
+            slice_rec = records[start:end]
+            if pre_encoded_uids is not None:
+                enc_uids = pre_encoded_uids[start:end]
+                entry_rows = [
+                    (row, uid_enc, encode(meta))
+                    for (row, _, meta), uid_enc in zip(slice_rec, enc_uids)
+                ]
+            else:
+                entry_rows = [(row, encode(uid), encode(meta)) for row, uid, meta in slice_rec]
+            try:
+                self.conn.executemany(
+                    "INSERT INTO entries (row, uid, meta) VALUES (?, ?, ?)",
+                    entry_rows,
+                )
+            except sqlite3.IntegrityError as error:
+                if pre_encoded_uids is not None:
+                    clashing = self.existing_uids(pre_encoded_uids, pre_encoded=True)
+                else:
+                    clashing = self.existing_uids([uid for _, uid, _ in records])
+                raise ValueError(
+                    f"Unique ID already exists: {sorted(clashing)[0] if clashing else error}"
+                ) from error
+            index_rows = _index_rows([(row, meta) for row, _, meta in slice_rec])
+            if index_rows:
+                self.conn.executemany(
+                    "INSERT INTO meta_index (key, kind, value, value_ci, num, row) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    index_rows,
+                )
 
-    @synchronized
     def metadata_for(self, uid: Any) -> Optional[Dict[str, Any]]:
-        """The metadata of one id, read in a single query.
+        with self._checkout_read_conn() as c:
+            row = c.execute("SELECT meta FROM entries WHERE uid = ?", (encode(uid),)).fetchone()
+            return decode(row[0]) if row else None
 
-        Looking up the row first and the document second would break if
-        compaction moved the entry between the two.
-        """
-        row = self.conn.execute("SELECT meta FROM entries WHERE uid = ?", (encode(uid),)).fetchone()
-        return decode(row[0]) if row else None
-
-    @synchronized
-    def rows_for(self, uids: Sequence[Any]) -> Dict[str, int]:
-        """Map each id that exists, in encoded form, to the row it occupies."""
+    def rows_for(self, uids: Sequence[Any], *, pre_encoded: bool = False) -> Dict[str, int]:
         found: Dict[str, int] = {}
-        for chunk in _chunks(list(uids), 512):
-            placeholders = ",".join("?" * len(chunk))
-            rows = self.conn.execute(
-                f"SELECT uid, row FROM entries WHERE uid IN ({placeholders})", [encode(u) for u in chunk]
-            )
-            found.update((uid, row) for uid, row in rows)
+        encoded_list = list(uids) if pre_encoded else [encode(u) for u in uids]
+        with self._checkout_read_conn() as c:
+            for chunk in _chunks(encoded_list, 512):
+                placeholders = ",".join("?" * len(chunk))
+                rows = c.execute(f"SELECT uid, row FROM entries WHERE uid IN ({placeholders})", chunk)
+                found.update((uid, row) for uid, row in rows)
         return found
 
     @synchronized
     def replace_metadata(self, records: Sequence[Tuple[int, Dict[str, Any]]]) -> None:
-        """Replace the metadata document of rows, reindexing what changed."""
         if not records:
             return
         rows = [row for row, _ in records]
@@ -398,43 +863,74 @@ class MetadataStore:
         self.conn.executemany(
             "UPDATE entries SET meta = ? WHERE row = ?", [(encode(meta), row) for row, meta in records]
         )
-        self.conn.executemany(
-            "INSERT INTO meta_index (key, value, num, row) VALUES (?, ?, ?, ?)", _index_rows(records)
-        )
+        index_rows = _index_rows(records)
+        if index_rows:
+            self.conn.executemany(
+                "INSERT INTO meta_index (key, kind, value, value_ci, num, row) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                index_rows,
+            )
 
     @synchronized
     def move_rows(self, moves: Sequence[Tuple[int, int]]) -> None:
-        """Move entries from one row slot to another, freeing the old slots."""
         if not moves:
             return
-        self.conn.executemany("UPDATE entries SET row = ? WHERE row = ?", [(new, old) for old, new in moves])
-        self.conn.executemany("UPDATE meta_index SET row = ? WHERE row = ?", [(new, old) for old, new in moves])
+        pairs = [(new, old) for old, new in moves]
+        self.conn.executemany("UPDATE entries SET row = ? WHERE row = ?", pairs)
+        self.conn.executemany("UPDATE meta_index SET row = ? WHERE row = ?", pairs)
 
     @synchronized
     def relocate(self, moves: Sequence[Tuple[int, int]]) -> None:
-        """Move entries to new row slots and free the slots they came from."""
         if not moves:
             return
         self.move_rows(moves)
         self.conn.executemany(
-            "INSERT OR IGNORE INTO free_rows (row, freed_at) VALUES (?, strftime('%s', 'now'))",
+            f"INSERT OR IGNORE INTO free_rows (row, freed_at) VALUES (?, {_NOW_SQL})",
             [(old,) for old, _ in moves],
         )
 
     @synchronized
+    def next_compact_batch(self, live: int, batch_size: int) -> Tuple[np.ndarray, np.ndarray]:
+        targets = [
+            r[0]
+            for r in self.conn.execute(
+                "SELECT row FROM free_rows WHERE row < ? ORDER BY row ASC LIMIT ?",
+                (live, batch_size),
+            )
+        ]
+        if not targets:
+            empty = np.empty(0, dtype=np.int64)
+            return empty, empty
+        sources = [
+            r[0]
+            for r in self.conn.execute(
+                "SELECT row FROM entries WHERE row >= ? ORDER BY row DESC LIMIT ?",
+                (live, len(targets)),
+            )
+        ]
+        width = min(len(targets), len(sources))
+        if width == 0:
+            empty = np.empty(0, dtype=np.int64)
+            return empty, empty
+        return np.asarray(sources[:width], dtype=np.int64), np.asarray(targets[:width], dtype=np.int64)
+
+    @synchronized
+    def apply_compact_batch(self, sources: np.ndarray, targets: np.ndarray) -> None:
+        if sources.size == 0:
+            return
+        pairs = list(zip(targets.tolist(), sources.tolist()))
+        self.conn.executemany("UPDATE entries SET row = ? WHERE row = ?", pairs)
+        self.conn.executemany("UPDATE meta_index SET row = ? WHERE row = ?", pairs)
+        for chunk in _chunks(targets.tolist(), 512):
+            placeholders = ",".join("?" * len(chunk))
+            self.conn.execute(f"DELETE FROM free_rows WHERE row IN ({placeholders})", chunk)
+
+    @synchronized
     def reset_free_rows(self, row_bound: int) -> None:
-        """Declare every slot below ``row_bound`` taken and drop the rest."""
         self.conn.execute("DELETE FROM free_rows")
         self.set_config("row_bound", row_bound)
 
-    @synchronized
     def layout_version(self) -> int:
-        """Counts the times entries have been moved between row slots.
-
-        A search reads this before and after it works. Row numbers mean
-        something different on either side of a move, so a search that
-        straddles one has to be taken again.
-        """
         return self.get_config("layout_version") or 0
 
     @synchronized
@@ -442,50 +938,43 @@ class MetadataStore:
         self.set_config("layout_version", self.layout_version() + 1)
 
     @synchronized
-    def remove(self, uids: Sequence[Any]) -> List[int]:
-        """Delete entries and return the row slots they occupied."""
+    def remove(self, uids: Sequence[Any], *, pre_encoded: bool = False) -> List[int]:
         rows: List[int] = []
-        for chunk in _chunks(list(uids), 512):
+        encoded_list = list(uids) if pre_encoded else [encode(u) for u in uids]
+        for chunk in _chunks(encoded_list, 512):
             placeholders = ",".join("?" * len(chunk))
-            encoded = [encode(u) for u in chunk]
             rows.extend(
                 r[0]
                 for r in self.conn.execute(
-                    f"SELECT row FROM entries WHERE uid IN ({placeholders})", encoded
+                    f"SELECT row FROM entries WHERE uid IN ({placeholders})", chunk
                 )
             )
-            self.conn.execute(f"DELETE FROM entries WHERE uid IN ({placeholders})", encoded)
+            self.conn.execute(f"DELETE FROM entries WHERE uid IN ({placeholders})", chunk)
         for chunk in _chunks(rows, 512):
             placeholders = ",".join("?" * len(chunk))
             self.conn.execute(f"DELETE FROM meta_index WHERE row IN ({placeholders})", chunk)
             self.conn.executemany(
-                "INSERT OR IGNORE INTO free_rows (row, freed_at) VALUES (?, strftime('%s', 'now'))",
+                f"INSERT OR IGNORE INTO free_rows (row, freed_at) VALUES (?, {_NOW_SQL})",
                 [(r,) for r in chunk],
             )
         return rows
 
-    @synchronized
     def fetch(self, rows: Sequence[int]) -> Dict[int, Tuple[Any, Dict[str, Any]]]:
-        """Map row numbers to their ``(uid, metadata)`` pairs."""
         found: Dict[int, Tuple[Any, Dict[str, Any]]] = {}
-        for chunk in _chunks(list(rows), 512):
-            placeholders = ",".join("?" * len(chunk))
-            for row, uid, meta in self.conn.execute(
-                f"SELECT row, uid, meta FROM entries WHERE row IN ({placeholders})", chunk
-            ):
-                found[row] = (decode(uid), decode(meta))
+        with self._checkout_read_conn() as c:
+            for chunk in _chunks(list(rows), 512):
+                placeholders = ",".join("?" * len(chunk))
+                for row, uid, meta in c.execute(
+                    f"SELECT row, uid, meta FROM entries WHERE row IN ({placeholders})", chunk
+                ):
+                    found[row] = (decode(uid), decode(meta))
         return found
 
     def iter_entries(self, page_size: int = 1000) -> Iterable[Tuple[int, Any, Dict[str, Any]]]:
-        """Stream entries a page at a time, holding the lock only per page.
-
-        Pages walk the ids, not the row numbers: an id stays put for the life
-        of its entry, while compaction moves rows around underneath.
-        """
         last_uid = ""
         while True:
-            with self.lock:
-                page = self.conn.execute(
+            with self._checkout_read_conn() as c:
+                page = c.execute(
                     "SELECT row, uid, meta FROM entries WHERE uid > ? ORDER BY uid LIMIT ?",
                     (last_uid, page_size),
                 ).fetchall()
@@ -495,122 +984,523 @@ class MetadataStore:
                 yield row, decode(uid), decode(meta)
             last_uid = page[-1][1]
 
-    @synchronized
+    def has_free_rows(self) -> bool:
+        with self._checkout_read_conn() as c:
+            return c.execute("SELECT 1 FROM free_rows LIMIT 1").fetchone() is not None
+
     def free_rows(self) -> np.ndarray:
-        """Row slots that are allocated in the file but hold no entry."""
-        return np.unique(
-            np.fromiter((r for (r,) in self.conn.execute("SELECT row FROM free_rows")), dtype=np.int64)
-        )
+        with self._checkout_read_conn() as c:
+            rows = c.execute("SELECT row FROM free_rows ORDER BY row ASC").fetchall()
+        if not rows:
+            return np.empty(0, dtype=np.int64)
+        return np.fromiter(map(itemgetter(0), rows), dtype=np.int64, count=len(rows))
 
-    @synchronized
+    def free_rows_in_range(self, start: int, end: int) -> np.ndarray:
+        with self._checkout_read_conn() as c:
+            rows = c.execute(
+                "SELECT row FROM free_rows WHERE row >= ? AND row < ?",
+                (start, end),
+            ).fetchall()
+        if not rows:
+            return np.empty(0, dtype=np.int64)
+        return np.fromiter(map(itemgetter(0), rows), dtype=np.int64, count=len(rows))
+
     def all_rows(self) -> np.ndarray:
-        return np.unique(
-            np.fromiter((r for (r,) in self.conn.execute("SELECT row FROM entries")), dtype=np.int64)
+        with self._checkout_read_conn() as c:
+            rows = c.execute("SELECT row FROM entries ORDER BY row ASC").fetchall()
+        if not rows:
+            return np.empty(0, dtype=np.int64)
+        return np.fromiter(map(itemgetter(0), rows), dtype=np.int64, count=len(rows))
+
+    # -- filtering (bounded memory + v2 covering indexes + CI support) -----
+
+    def _query_bounded(
+        self,
+        sql: str,
+        params: Sequence[Any],
+        *,
+        limit: Optional[int] = FILTER_RAM_ROWS,
+        row_range: Optional[Tuple[int, int]] = None,
+    ) -> np.ndarray:
+        if row_range is not None:
+            sql = f"{sql} AND row >= ? AND row < ?"
+            params = [*params, row_range[0], row_range[1]]
+
+        with self._checkout_read_conn() as c:
+            cur = c.execute(sql, params)
+            if limit is None:
+                rows = cur.fetchall()
+                if not rows:
+                    return np.empty(0, dtype=np.int64)
+                return np.unique(np.fromiter(map(itemgetter(0), rows), dtype=np.int64, count=len(rows)))
+
+            parts: List[np.ndarray] = []
+            total = 0
+            while True:
+                batch = cur.fetchmany(4096)
+                if not batch:
+                    break
+                total += len(batch)
+                if total > limit:
+                    cur.close()
+                    raise _OversizedResult()
+                parts.append(np.fromiter(map(itemgetter(0), batch), dtype=np.int64, count=len(batch)))
+        if not parts:
+            return np.empty(0, dtype=np.int64)
+        combined = parts[0] if len(parts) == 1 else np.concatenate(parts)
+        return np.unique(combined)
+
+    def _eq_rows(
+        self,
+        key: str,
+        operand: Any,
+        *,
+        case_sensitive: bool = True,
+        limit: Optional[int] = FILTER_RAM_ROWS,
+        row_range: Optional[Tuple[int, int]] = None,
+    ) -> np.ndarray:
+        if isinstance(operand, str):
+            if case_sensitive:
+                return self._query_bounded(
+                    f"SELECT DISTINCT row FROM meta_index WHERE key = ? AND kind IN ({KIND_STR_SCALAR}, {KIND_STR_LIST}) AND value = ?",
+                    (key, operand),
+                    limit=limit,
+                    row_range=row_range,
+                )
+            return self._query_bounded(
+                f"SELECT DISTINCT row FROM meta_index WHERE key = ? AND kind IN ({KIND_STR_SCALAR}, {KIND_STR_LIST}) AND value_ci = ?",
+                (key, operand.casefold()),
+                limit=limit,
+                row_range=row_range,
+            )
+        return self._query_bounded(
+            f"SELECT DISTINCT row FROM meta_index WHERE key = ? AND kind IN ({KIND_JSON_SCALAR}, {KIND_JSON_LIST}) AND value = ?",
+            (key, encode(operand)),
+            limit=limit,
+            row_range=row_range,
         )
 
-    # -- filtering ---------------------------------------------------------
+    def _in_rows(
+        self,
+        key: str,
+        operand: Any,
+        *,
+        case_sensitive: bool = True,
+        limit: Optional[int] = FILTER_RAM_ROWS,
+        row_range: Optional[Tuple[int, int]] = None,
+    ) -> np.ndarray:
+        values = list(operand) if isinstance(operand, (list, tuple, set)) else [operand]
+        if not values:
+            return np.empty(0, dtype=np.int64)
+        str_vals = [v if case_sensitive else v.casefold() for v in values if isinstance(v, str)]
+        json_vals = [encode(v) for v in values if not isinstance(v, str)]
+        acc = np.empty(0, dtype=np.int64)
 
-    def _condition_rows(self, key: str, condition: Any) -> Set[int]:
-        """Row numbers matching one ``{key: condition}`` pair.
+        def merge_chunk(chunk_rows: np.ndarray) -> None:
+            nonlocal acc
+            if chunk_rows.size == 0:
+                return
+            acc = chunk_rows if acc.size == 0 else np.union1d(acc, chunk_rows)
+            if limit is not None and acc.size > limit:
+                raise _OversizedResult()
 
-        An operator document may carry several operators, and every one of
-        them has to hold: ``{"$gt": 1, "$lt": 10}`` is a range, not a ``$gt``
-        with something ignored after it.
+        if str_vals:
+            col = "value" if case_sensitive else "value_ci"
+            for chunk in _chunks(list(dict.fromkeys(str_vals)), 512):
+                ph = ",".join("?" * len(chunk))
+                merge_chunk(
+                    self._query_bounded(
+                        f"SELECT DISTINCT row FROM meta_index WHERE key = ? AND kind IN ({KIND_STR_SCALAR}, {KIND_STR_LIST}) AND {col} IN ({ph})",
+                        [key, *chunk],
+                        limit=limit,
+                        row_range=row_range,
+                    )
+                )
+        if json_vals:
+            for chunk in _chunks(list(dict.fromkeys(json_vals)), 512):
+                ph = ",".join("?" * len(chunk))
+                merge_chunk(
+                    self._query_bounded(
+                        f"SELECT DISTINCT row FROM meta_index WHERE key = ? AND kind IN ({KIND_JSON_SCALAR}, {KIND_JSON_LIST}) AND value IN ({ph})",
+                        [key, *chunk],
+                        limit=limit,
+                        row_range=row_range,
+                    )
+                )
+        return acc
+
+    def _contains_rows(
+        self,
+        key: str,
+        operand: Any,
+        *,
+        case_sensitive: bool = True,
+        limit: Optional[int] = FILTER_RAM_ROWS,
+        row_range: Optional[Tuple[int, int]] = None,
+    ) -> np.ndarray:
+        if not isinstance(operand, str):
+            return self._query_bounded(
+                f"SELECT DISTINCT row FROM meta_index WHERE key = ? AND kind = {KIND_JSON_LIST} AND value = ?",
+                (key, encode(operand)),
+                limit=limit,
+                row_range=row_range,
+            )
+        substr_from = "meta_index INDEXED BY meta_index_row" if row_range is not None else "meta_index"
+        if case_sensitive:
+            list_hits = self._query_bounded(
+                f"SELECT DISTINCT row FROM meta_index WHERE key = ? AND kind = {KIND_STR_LIST} AND value = ?",
+                (key, operand),
+                limit=limit,
+                row_range=row_range,
+            )
+            str_hits = self._query_bounded(
+                f"SELECT DISTINCT row FROM {substr_from} WHERE key = ? AND kind = {KIND_STR_SCALAR} AND instr(value, ?) > 0",
+                (key, operand),
+                limit=limit,
+                row_range=row_range,
+            )
+        else:
+            needle = operand.casefold()
+            list_hits = self._query_bounded(
+                f"SELECT DISTINCT row FROM meta_index WHERE key = ? AND kind = {KIND_STR_LIST} AND value_ci = ?",
+                (key, needle),
+                limit=limit,
+                row_range=row_range,
+            )
+            str_hits = self._query_bounded(
+                f"SELECT DISTINCT row FROM {substr_from} WHERE key = ? AND kind = {KIND_STR_SCALAR} "
+                "AND value_ci IS NOT NULL AND instr(value_ci, ?) > 0",
+                (key, needle),
+                limit=limit,
+                row_range=row_range,
+            )
+        if list_hits.size == 0:
+            return str_hits
+        if str_hits.size == 0:
+            return list_hits
+        merged = np.union1d(list_hits, str_hits)
+        if limit is not None and merged.size > limit:
+            raise _OversizedResult()
+        return merged
+
+    def _range_rows(
+        self,
+        key: str,
+        bounds: List[Tuple[str, Any, bool]],
+        *,
+        limit: Optional[int] = FILTER_RAM_ROWS,
+        row_range: Optional[Tuple[int, int]] = None,
+    ) -> np.ndarray:
+        """Evaluate ordered comparisons ``(cmp_op, operand, case_sensitive)`` on one key.
+
+        Only numbers (including IEEE-754 ``±inf`` natively ordered in SQLite
+        ``REAL``) and strings are orderable; ``NaN`` and non-orderable JSON
+        types (``None``, ``bool``, ``dict``, ``list``) always match nothing.
         """
+        num_bounds: List[Tuple[str, float]] = []
+        str_cs_bounds: List[Tuple[str, str]] = []
+        str_ci_bounds: List[Tuple[str, str]] = []
+
+        for cmp_op, operand, cs in bounds:
+            number = _numeric(operand)
+            if number is not None:
+                num_bounds.append((cmp_op, number))
+            elif isinstance(operand, str):
+                if cs:
+                    str_cs_bounds.append((cmp_op, operand))
+                else:
+                    str_ci_bounds.append((cmp_op, operand.casefold()))
+            else:
+                # NaN, None, bool, dict, list are not orderable -> empty result.
+                return np.empty(0, dtype=np.int64)
+
+        range_from = "meta_index INDEXED BY meta_index_row" if row_range is not None else "meta_index"
+        results: Optional[np.ndarray] = None
+
+        if num_bounds:
+            # 1. Scalar numeric values: single fused covering-index range scan (supports ±inf!).
+            scalar_preds = [f"num {op} ?" for op, _ in num_bounds]
+            scalar_params: List[Any] = [key, *[val for _, val in num_bounds]]
+            scalar_hits = self._query_bounded(
+                f"SELECT DISTINCT row FROM {range_from} WHERE key = ? AND kind = {KIND_JSON_SCALAR} "
+                f"AND num IS NOT NULL AND " + " AND ".join(scalar_preds),
+                scalar_params,
+                limit=limit,
+                row_range=row_range,
+            )
+
+            # 2. List numeric elements: intersect per bound for v1 / split-clause parity.
+            list_hits: Optional[np.ndarray] = None
+            for op, val in num_bounds:
+                part = self._query_bounded(
+                    f"SELECT DISTINCT row FROM {range_from} WHERE key = ? AND kind = {KIND_JSON_LIST} AND num IS NOT NULL AND num {op} ?",
+                    (key, val),
+                    limit=limit,
+                    row_range=row_range,
+                )
+                list_hits = part if list_hits is None else np.intersect1d(list_hits, part, assume_unique=True)
+                if list_hits.size == 0:
+                    break
+
+            if list_hits is None or list_hits.size == 0:
+                num_hits = scalar_hits
+            elif scalar_hits.size == 0:
+                num_hits = list_hits
+            else:
+                num_hits = np.union1d(scalar_hits, list_hits)
+                if limit is not None and num_hits.size > limit:
+                    raise _OversizedResult()
+            results = num_hits
+            if results.size == 0:
+                return results
+
+        for col, kind_filter_extra, str_bounds in (
+            ("value", "", str_cs_bounds),
+            ("value_ci", " AND value_ci IS NOT NULL", str_ci_bounds),
+        ):
+            if not str_bounds:
+                continue
+            preds = [f"{col} {op} ?" for op, _ in str_bounds]
+            params = [key, *[v for _, v in str_bounds]]
+            scalar_hits = self._query_bounded(
+                f"SELECT DISTINCT row FROM {range_from} WHERE key = ? AND kind = {KIND_STR_SCALAR}{kind_filter_extra} AND "
+                + " AND ".join(preds),
+                params,
+                limit=limit,
+                row_range=row_range,
+            )
+            list_hits = None
+            for op, v in str_bounds:
+                part = self._query_bounded(
+                    f"SELECT DISTINCT row FROM {range_from} WHERE key = ? AND kind = {KIND_STR_LIST}{kind_filter_extra} AND {col} {op} ?",
+                    (key, v),
+                    limit=limit,
+                    row_range=row_range,
+                )
+                list_hits = part if list_hits is None else np.intersect1d(list_hits, part, assume_unique=True)
+                if list_hits.size == 0:
+                    break
+            if list_hits is None or list_hits.size == 0:
+                s_hits = scalar_hits
+            elif scalar_hits.size == 0:
+                s_hits = list_hits
+            else:
+                s_hits = np.union1d(scalar_hits, list_hits)
+                if limit is not None and s_hits.size > limit:
+                    raise _OversizedResult()
+            results = s_hits if results is None else np.intersect1d(results, s_hits, assume_unique=True)
+            if results.size == 0:
+                return results
+
+        return results if results is not None else np.empty(0, dtype=np.int64)
+
+    def _condition_set(
+        self,
+        key: str,
+        condition: Any,
+        *,
+        limit: Optional[int] = FILTER_RAM_ROWS,
+        row_range: Optional[Tuple[int, int]] = None,
+    ) -> _RowSet:
         if not isinstance(condition, dict):
-            return self._query("SELECT row FROM meta_index WHERE key = ? AND value = ?", (key, encode(condition)))
+            return _RowSet(self._eq_rows(key, condition, case_sensitive=True, limit=limit, row_range=row_range), False)
         if not condition:
             raise ValueError(f"Empty operator document for key {key!r}.")
 
-        matched: Optional[np.ndarray] = None
-        for operator, operand in condition.items():
-            rows = self._operator_rows(key, operator, operand)
-            matched = rows if matched is None else np.intersect1d(matched, rows, assume_unique=True)
-            if matched.size == 0:
-                return matched
-        return matched
+        case_sensitive = True
+        ops: List[Tuple[str, Any]] = []
+        for op, operand in condition.items():
+            if op == "$case_sensitive":
+                if not isinstance(operand, bool):
+                    raise ValueError(f"$case_sensitive must be a bool, got {type(operand).__name__}.")
+                case_sensitive = operand
+            else:
+                if op not in OPERATORS:
+                    raise ValueError(f"Invalid operator: {op}. Expected one of {', '.join(OPERATORS)}")
+                ops.append((op, operand))
+        if not ops:
+            raise ValueError(f"Empty operator document for key {key!r}.")
 
-    def _operator_rows(self, key: str, operator: str, operand: Any) -> Set[int]:
-        """Row numbers matching a single operator against one key."""
+        if not case_sensitive:
+            ops = [(_CASE_INSENSITIVE_MAP.get(op, op), val) for op, val in ops]
+
+        range_bounds: List[Tuple[str, Any, bool]] = []
+        other_ops: List[Tuple[str, Any]] = []
+        for op, val in ops:
+            if op in _COMPARISONS:
+                range_bounds.append((_COMPARISONS[op], val, True))
+            elif op in _CI_COMPARISONS:
+                range_bounds.append((_CI_COMPARISONS[op], val, False))
+            else:
+                other_ops.append((op, val))
+
+        matched: Optional[_RowSet] = None
+
+        def combine(rs: _RowSet) -> Optional[_RowSet]:
+            nonlocal matched
+            matched = rs if matched is None else _intersect_sets(matched, rs, limit=limit)
+            if not matched.negated and matched.rows.size == 0:
+                return matched
+            return None
+
+        if range_bounds:
+            early = combine(_RowSet(self._range_rows(key, range_bounds, limit=limit, row_range=row_range), False))
+            if early is not None:
+                return early
+
+        for op, operand in other_ops:
+            rs = self._operator_set(key, op, operand, limit=limit, row_range=row_range)
+            early = combine(rs)
+            if early is not None:
+                return early
+
+        return matched  # type: ignore[return-value]
+
+    def _operator_set(
+        self,
+        key: str,
+        operator: str,
+        operand: Any,
+        *,
+        limit: Optional[int] = FILTER_RAM_ROWS,
+        row_range: Optional[Tuple[int, int]] = None,
+    ) -> _RowSet:
         if operator == "$eq":
-            return self._condition_rows(key, operand)
+            return _RowSet(self._eq_rows(key, operand, case_sensitive=True, limit=limit, row_range=row_range), False)
+        if operator == "$ieq":
+            return _RowSet(self._eq_rows(key, operand, case_sensitive=False, limit=limit, row_range=row_range), False)
         if operator == "$ne":
-            return self._all_except(
-                self._query("SELECT row FROM meta_index WHERE key = ? AND value = ?", (key, encode(operand)))
-            )
-        if operator in _COMPARISONS:
-            comparison = _COMPARISONS[operator]
-            number = _numeric(operand)
-            if number is not None:
-                return self._query(
-                    f"SELECT row FROM meta_index WHERE key = ? AND num IS NOT NULL AND num {comparison} ?",
-                    (key, number),
-                )
-            # Comparing JSON text only means anything within one type: the
-            # encoding of a string, a boolean and null sort by their first
-            # character, which says nothing about the values.
-            encoded = encode(operand)
-            return self._query(
-                f"SELECT row FROM meta_index WHERE key = ? AND num IS NULL AND value {comparison} ? "
-                f"AND substr(value, 1, 1) = ?",
-                (key, encoded, encoded[:1]),
-            )
-        if operator in ("$in", "$nin"):
-            values = list(operand) if isinstance(operand, (list, tuple, set)) else [operand]
-            matched = np.unique(
-                np.concatenate(
-                    [
-                        self._query("SELECT row FROM meta_index WHERE key = ? AND value = ?", (key, encode(value)))
-                        for value in values
-                    ]
-                    or [np.empty(0, dtype=np.int64)]
-                )
-            )
-            return matched if operator == "$in" else self._all_except(matched)
+            return _RowSet(self._eq_rows(key, operand, case_sensitive=True, limit=limit, row_range=row_range), True)
+        if operator == "$ine":
+            return _RowSet(self._eq_rows(key, operand, case_sensitive=False, limit=limit, row_range=row_range), True)
+        if operator == "$in":
+            return _RowSet(self._in_rows(key, operand, case_sensitive=True, limit=limit, row_range=row_range), False)
+        if operator == "$iin":
+            return _RowSet(self._in_rows(key, operand, case_sensitive=False, limit=limit, row_range=row_range), False)
+        if operator == "$nin":
+            return _RowSet(self._in_rows(key, operand, case_sensitive=True, limit=limit, row_range=row_range), True)
+        if operator == "$inin":
+            return _RowSet(self._in_rows(key, operand, case_sensitive=False, limit=limit, row_range=row_range), True)
         if operator == "$contains":
-            # List members are indexed one by one, so equality covers lists;
-            # strings additionally match on substring.
-            matched = self._query("SELECT row FROM meta_index WHERE key = ? AND value = ?", (key, encode(operand)))
-            if isinstance(operand, str):
-                # Match the encoded form against the encoded values, minus its
-                # surrounding quotes. Comparing the raw text would let a bare
-                # quote match the quoting of every string in the index.
-                needle = encode(operand)[1:-1]
-                matched = np.union1d(
-                    matched,
-                    self._query(
-                        "SELECT row FROM meta_index WHERE key = ? AND value LIKE ? ESCAPE '\\' "
-                        "AND substr(value, 1, 1) = '\"'",
-                        (key, f"%{_escape_like(needle)}%"),
-                    ),
-                )
-            return matched
+            return _RowSet(self._contains_rows(key, operand, case_sensitive=True, limit=limit, row_range=row_range), False)
+        if operator == "$icontains":
+            return _RowSet(self._contains_rows(key, operand, case_sensitive=False, limit=limit, row_range=row_range), False)
         if operator == "$exists":
-            present = self._query("SELECT row FROM meta_index WHERE key = ?", (key,))
-            return present if operand else self._all_except(present)
+            exists_from = "meta_index INDEXED BY meta_index_row" if row_range is not None else "meta_index"
+            present = self._query_bounded(
+                f"SELECT DISTINCT row FROM {exists_from} WHERE key = ?",
+                (key,),
+                limit=limit,
+                row_range=row_range,
+            )
+            return _RowSet(present, not bool(operand))
         raise ValueError(f"Invalid operator: {operator}. Expected one of {', '.join(OPERATORS)}")
 
-    def _query(self, sql: str, params: Sequence[Any]) -> np.ndarray:
-        """Row numbers as a sorted array.
-
-        Row ids travel as ``int64`` arrays rather than Python sets: a filter
-        that matches a million rows costs 8 MB this way and about 64 MB as a
-        set, and a search must not carry the collection in memory.
-        """
-        return np.unique(np.fromiter((row[0] for row in self.conn.execute(sql, params)), dtype=np.int64))
-
-    def _all_except(self, excluded: np.ndarray) -> np.ndarray:
-        return np.setdiff1d(self.all_rows(), excluded, assume_unique=True)
-
-    def _clause_rows(self, clause: Dict[str, Any]) -> Optional[np.ndarray]:
-        """Rows matching every pair of one filter dictionary (AND)."""
-        matched: Optional[np.ndarray] = None
+    def _clause_set(
+        self,
+        clause: Dict[str, Any],
+        *,
+        limit: Optional[int] = FILTER_RAM_ROWS,
+        row_range: Optional[Tuple[int, int]] = None,
+    ) -> Optional[_RowSet]:
+        matched: Optional[_RowSet] = None
         for key, condition in clause.items():
-            rows = self._condition_rows(key, condition)
-            matched = rows if matched is None else np.intersect1d(matched, rows, assume_unique=True)
-            if matched.size == 0:
+            rs = self._condition_set(key, condition, limit=limit, row_range=row_range)
+            matched = rs if matched is None else _intersect_sets(matched, rs, limit=limit)
+            if not matched.negated and matched.rows.size == 0:
                 return matched
         return matched
+
+    def _evaluate_filters(
+        self,
+        metadata_filter: Any,
+        exclude_filter: Any,
+        or_filters: Any,
+        *,
+        limit: Optional[int],
+        row_range: Optional[Tuple[int, int]] = None,
+    ) -> Optional[_RowSet]:
+        matched: Optional[_RowSet] = None
+
+        for clause in _as_clauses(metadata_filter):
+            rs = self._clause_set(clause, limit=limit, row_range=row_range)
+            if rs is not None:
+                matched = rs if matched is None else _intersect_sets(matched, rs, limit=limit)
+                if not matched.negated and matched.rows.size == 0:
+                    return matched
+
+        or_clauses = _as_clauses(or_filters)
+        if or_clauses:
+            or_acc: Optional[_RowSet] = None
+            for clause in or_clauses:
+                rs = self._clause_set(clause, limit=limit, row_range=row_range)
+                if rs is not None:
+                    or_acc = rs if or_acc is None else _union_sets(or_acc, rs, limit=limit)
+            if or_acc is None:
+                or_acc = _RowSet(np.empty(0, dtype=np.int64), False)
+            matched = or_acc if matched is None else _intersect_sets(matched, or_acc, limit=limit)
+            if not matched.negated and matched.rows.size == 0:
+                return matched
+
+        for clause in _as_clauses(exclude_filter):
+            rs = self._clause_set(clause, limit=limit, row_range=row_range)
+            if rs is None or (not rs.negated and rs.rows.size == 0):
+                continue
+            inverted = _RowSet(rs.rows, not rs.negated)
+            matched = inverted if matched is None else _intersect_sets(matched, inverted, limit=limit)
+            if not matched.negated and matched.rows.size == 0:
+                return matched
+
+        return matched
+
+    def plan_filter(
+        self,
+        metadata_filter: Any = None,
+        exclude_filter: Any = None,
+        or_filters: Any = None,
+    ) -> FilterPlan:
+        """Resolve filters into a bounded-memory ``FilterPlan`` for search."""
+        validate_filter_tree(metadata_filter, exclude_filter, or_filters)
+        if not (_as_clauses(metadata_filter) or _as_clauses(or_filters) or _as_clauses(exclude_filter)):
+            return FilterPlan(mode="all")
+
+        try:
+            rs = self._evaluate_filters(
+                metadata_filter, exclude_filter, or_filters, limit=FILTER_RAM_ROWS
+            )
+        except _OversizedResult:
+            def chunk_mask(start: int, end: int) -> np.ndarray:
+                length = end - start
+                sub = self._evaluate_filters(
+                    metadata_filter,
+                    exclude_filter,
+                    or_filters,
+                    limit=None,
+                    row_range=(start, end),
+                )
+                if sub is None:
+                    return np.ones(length, dtype=bool)
+                if sub.negated:
+                    mask = np.ones(length, dtype=bool)
+                    if sub.rows.size:
+                        mask[sub.rows - start] = False
+                    return mask
+                mask = np.zeros(length, dtype=bool)
+                if sub.rows.size:
+                    mask[sub.rows - start] = True
+                return mask
+
+            return FilterPlan(mode="chunked", chunk_mask=chunk_mask)
+
+        if rs is None:
+            return FilterPlan(mode="all")
+        if rs.negated:
+            if rs.rows.size == 0:
+                return FilterPlan(mode="all")
+            return FilterPlan(mode="exclude", rows=rs.rows)
+        if rs.rows.size == 0:
+            return FilterPlan(mode="empty")
+        return FilterPlan(mode="include", rows=rs.rows)
 
     def filter_rows(
         self,
@@ -618,87 +1508,52 @@ class MetadataStore:
         exclude_filter: Any = None,
         or_filters: Any = None,
     ) -> Optional[np.ndarray]:
-        """Resolve the three filter kinds to row numbers.
-
-        Returns ``None`` when no filter applies, meaning "every row".
-        """
-        with self.lock:
-            matched: Optional[np.ndarray] = None
-
-            for clause in _as_clauses(metadata_filter):
-                rows = self._clause_rows(clause)
-                if rows is not None:
-                    matched = rows if matched is None else np.intersect1d(matched, rows, assume_unique=True)
-
-            clauses = _as_clauses(or_filters)
-            if clauses:
-                found = [self._clause_rows(clause) for clause in clauses]
-                alternatives = np.unique(
-                    np.concatenate([rows for rows in found if rows is not None and rows.size] or [np.empty(0, dtype=np.int64)])
-                )
-                matched = alternatives if matched is None else np.intersect1d(matched, alternatives, assume_unique=True)
-
-            for clause in _as_clauses(exclude_filter):
-                rows = self._clause_rows(clause)
-                if rows is None or rows.size == 0:
-                    continue
-                matched = (
-                    self._all_except(rows)
-                    if matched is None
-                    else np.setdiff1d(matched, rows, assume_unique=True)
-                )
-
-            return matched
+        """Resolve the three filter kinds to explicit matching row numbers."""
+        validate_filter_tree(metadata_filter, exclude_filter, or_filters)
+        if not (_as_clauses(metadata_filter) or _as_clauses(or_filters) or _as_clauses(exclude_filter)):
+            return None
+        rs = self._evaluate_filters(metadata_filter, exclude_filter, or_filters, limit=None)
+        if rs is None:
+            return None
+        if rs.negated:
+            return np.setdiff1d(self.all_rows(), rs.rows, assume_unique=True)
+        return rs.rows
 
     # -- lifecycle ---------------------------------------------------------
 
     def close(self) -> None:
-        with self.lock:
+        with self.lock, self._version_lock, self._pool_lock:
+            self._closed = True
             if os.getpid() == self._pid:
-                self._conn.close()
-            self._open_connections.clear()
+                _close_pool_and_conns(self._open_connections, self._read_pool)
+            else:
+                self._open_connections.clear()
+            self._finalizer.detach()
 
 
-def _close_all(connections: List[sqlite3.Connection]) -> None:
-    """Close connections a dropped store left open."""
-    for connection in connections:
-        try:
-            connection.close()
-        except sqlite3.Error:  # pragma: no cover - already unusable
-            pass
-    connections.clear()
-
-
-def _index_rows(records: Sequence[Tuple[int, Dict[str, Any]]]) -> List[Tuple[str, Optional[str], Optional[float], int]]:
-    """One inverted-index row per metadata value, list values one by one.
-
-    An empty list still gets a row, with a NULL value: without it the key
-    would have no rows at all and would look as though it were not there.
-    """
-    indexed: List[Tuple[str, Optional[str], Optional[float], int]] = []
+def _index_rows(
+    records: Sequence[Tuple[int, Dict[str, Any]]],
+) -> List[Tuple[str, int, Optional[str], Optional[str], Optional[float], int]]:
+    """Build v2 ``meta_index`` rows: ``(key, kind, value, value_ci, num, row)``."""
+    indexed: List[Tuple[str, int, Optional[str], Optional[str], Optional[float], int]] = []
     for row, meta in records:
         for key, value in meta.items():
-            items = list(value) if isinstance(value, (list, tuple, set)) else [value]
-            if not items:
-                indexed.append((key, None, None, row))  # present, but holds nothing
-                continue
-            indexed.extend((key, encode(item), _numeric(item), row) for item in items)
+            if not isinstance(key, str):
+                raise ValueError(f"Metadata keys must be strings, got {type(key).__name__}.")
+            if isinstance(value, (list, tuple, set)):
+                if not value:
+                    indexed.append((key, KIND_JSON_LIST, None, None, None, row))
+                    continue
+                for item in value:
+                    if isinstance(item, str):
+                        indexed.append((key, KIND_STR_LIST, item, item.casefold(), None, row))
+                    else:
+                        indexed.append((key, KIND_JSON_LIST, encode(item), None, _numeric(item), row))
+            elif isinstance(value, str):
+                indexed.append((key, KIND_STR_SCALAR, value, value.casefold(), None, row))
+            else:
+                indexed.append((key, KIND_JSON_SCALAR, encode(value), None, _numeric(value), row))
     return indexed
-
-
-def _as_clauses(filters: Any) -> List[Dict[str, Any]]:
-    """Normalize a dict / list of dicts / ``None`` into a list of non-empty dicts."""
-    if not filters:
-        return []
-    if isinstance(filters, dict):
-        filters = [filters]
-    return [clause for clause in filters if clause]
-
-
-def _escape_like(value: str) -> str:
-    for char in ("\\", "%", "_"):
-        value = value.replace(char, "\\" + char)
-    return value
 
 
 def _chunks(items: List[Any], size: int) -> Iterable[List[Any]]:

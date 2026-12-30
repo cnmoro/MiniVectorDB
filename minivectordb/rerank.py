@@ -18,15 +18,53 @@ NGRAM_RANGE = (1, 6)
 EPSILON = 1e-9
 
 
-def hash_features(text: str, n_features: int = N_FEATURES, ngram_range: Tuple[int, int] = NGRAM_RANGE) -> np.ndarray:
+def hash_features(
+    text: str, n_features: int = N_FEATURES, ngram_range: Tuple[int, int] = NGRAM_RANGE
+) -> np.ndarray:
     """Hash the character n-grams of ``text`` into a fixed-size count vector."""
-    features = np.zeros(n_features, dtype=np.float32)
+    if n_features <= 0:
+        raise ValueError(f"n_features must be >= 1, got {n_features}.")
     low, high = ngram_range
-    for size in range(low, high + 1):
-        for start in range(len(text) - size + 1):
-            bucket = crc32(text[start : start + size].encode("utf-8")) % n_features
-            features[bucket] += 1.0
-    return features
+    if low <= 0 or high < low:
+        raise ValueError(f"ngram_range must satisfy 1 <= low <= high, got {ngram_range!r}.")
+    counts = [0] * n_features
+    mask = n_features - 1
+    is_pow2 = (n_features & mask) == 0
+    _crc32 = crc32
+
+    if text.isascii():
+        data = text.encode("ascii")
+        n = len(data)
+        upper = min(high, n)
+        if is_pow2:
+            for size in range(low, upper + 1):
+                for start in range(n - size + 1):
+                    counts[_crc32(data[start : start + size]) & mask] += 1
+        else:
+            for size in range(low, upper + 1):
+                for start in range(n - size + 1):
+                    counts[_crc32(data[start : start + size]) % n_features] += 1
+    else:
+        # Encode once and slice UTF-8 byte offsets so multi-byte characters
+        # produce bit-identical hashes without encoding every n-gram separately.
+        encoded = text.encode("utf-8", errors="surrogatepass")
+        offsets = [0]
+        pos = 0
+        for ch in text:
+            pos += len(ch.encode("utf-8", errors="surrogatepass"))
+            offsets.append(pos)
+        n = len(text)
+        upper = min(high, n)
+        if is_pow2:
+            for size in range(low, upper + 1):
+                for start in range(n - size + 1):
+                    counts[_crc32(encoded[offsets[start] : offsets[start + size]]) & mask] += 1
+        else:
+            for size in range(low, upper + 1):
+                for start in range(n - size + 1):
+                    counts[_crc32(encoded[offsets[start] : offsets[start + size]]) % n_features] += 1
+
+    return np.array(counts, dtype=np.float32)
 
 
 def _unit(vector: np.ndarray) -> np.ndarray:
@@ -38,8 +76,17 @@ def text_hash_scores(query: str, documents: Sequence[str]) -> np.ndarray:
     """Cosine similarity between hashed character n-grams of query and documents."""
     if not documents:
         return np.zeros(0, dtype=np.float32)
-    query_vector = _unit(hash_features(query))
-    return np.array([float(query_vector @ _unit(hash_features(doc))) for doc in documents], dtype=np.float32)
+    query_vector = hash_features(query)
+    q_norm = float(np.linalg.norm(query_vector))
+    if q_norm == 0.0:
+        return np.zeros(len(documents), dtype=np.float32)
+    query_vector = query_vector / q_norm
+
+    matrix = np.vstack([hash_features(doc) for doc in documents])
+    norms = np.linalg.norm(matrix, axis=1)
+    scores = matrix @ query_vector
+    np.divide(scores, norms, out=scores, where=norms > 0)
+    return scores.astype(np.float32, copy=False)
 
 
 def fuzzy_scores(query: str, documents: Sequence[str]) -> np.ndarray:

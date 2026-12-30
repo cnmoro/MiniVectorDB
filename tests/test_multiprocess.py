@@ -353,6 +353,7 @@ def test_shared_storage_avoids_the_write_ahead_log(tmp_path):
         assert ids == [1]
 
 
+@pytest.mark.skipif(not os.path.exists("/proc/self/mountinfo"), reason="needs Linux /proc/self/mountinfo")
 def test_filesystem_detection(tmp_path):
     assert filesystem_type(str(tmp_path)) in LOCAL_FILESYSTEMS
     assert is_network_storage(str(tmp_path)) is False

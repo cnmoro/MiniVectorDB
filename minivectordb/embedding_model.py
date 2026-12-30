@@ -6,7 +6,7 @@ torch, transformers or onnxruntime.
 """
 from __future__ import annotations
 
-from typing import Iterable, Sequence, Union
+from typing import Iterable, Optional, Sequence, Union
 
 import numpy as np
 
@@ -32,7 +32,7 @@ class EmbeddingModel:
 
     dimension = DIMENSION
 
-    def __init__(self, denoise: bool = True, threads: int | None = None, denoise_fn=None):
+    def __init__(self, denoise: bool = True, threads: Optional[int] = None, denoise_fn=None):
         from usem3 import USE  # imported lazily: loading it maps the model file
 
         kwargs = {"denoise": denoise, "denoise_fn": denoise_fn}
@@ -52,6 +52,10 @@ class EmbeddingModel:
 
     def extract_embeddings_batch(self, texts: Sequence[str]) -> np.ndarray:
         """Encode many strings at once into an ``(N, 512)`` float32 matrix."""
+        if isinstance(texts, (str, bytes)):
+            raise TypeError(
+                f"Expected a sequence of strings, got a single {type(texts).__name__}."
+            )
         texts = list(texts)
         if not texts:
             return np.zeros((0, DIMENSION), dtype=np.float32)
