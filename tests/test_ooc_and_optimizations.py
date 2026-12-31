@@ -1122,23 +1122,36 @@ def test_post_fork_active_scans_never_underflows(tmp_path):
 
 
 def test_blas_single_thread_no_cross_thread_pinning_and_fork_reset(monkeypatch):
-    """Overlapping threads with real threadpoolctl.OpenBLASController restore true baseline & clear owner."""
+    """Overlapping threads with OpenBLASController restore true baseline & clear owner."""
     import threadpoolctl
 
     state = {"threads": 8}
+    has_controlling_thread = hasattr(threadpoolctl.OpenBLASController, "clear_controlling_thread")
 
-    class SimOpenBLAS(threadpoolctl.OpenBLASController):
-        def __init__(self):
-            self.threading_layer = "pthreads"
+    if has_controlling_thread:
+        class SimOpenBLAS(threadpoolctl.OpenBLASController):
+            def __init__(self):
+                self.threading_layer = "pthreads"
 
-        def get_num_threads(self):
-            return state["threads"]
+            def get_num_threads(self):
+                return state["threads"]
 
-        def _real_set_num_threads(self, num_threads):
-            state["threads"] = num_threads
+            def _real_set_num_threads(self, num_threads):
+                state["threads"] = num_threads
+
+        threadpoolctl.OpenBLASController.clear_controlling_thread(force=True)
+    else:
+        class SimOpenBLAS(threadpoolctl.OpenBLASController):
+            def __init__(self):
+                self.threading_layer = "pthreads"
+
+            def get_num_threads(self):
+                return state["threads"]
+
+            def set_num_threads(self, num_threads):
+                state["threads"] = num_threads
 
     lib = SimOpenBLAS()
-    threadpoolctl.OpenBLASController.clear_controlling_thread(force=True)
 
     class FakeCtrl:
         lib_controllers = [lib]
@@ -1180,7 +1193,8 @@ def test_blas_single_thread_no_cross_thread_pinning_and_fork_reset(monkeypatch):
     # OpenBLAS must stay at 1 while EITHER thread is active, then restore 8 and clear controlling_thread!
     assert observed == {"a_in": 1, "b_in": 1, "a_out": 1, "b_after_a_out": 1, "b_out": 8}, observed
     assert state["threads"] == 8
-    assert threadpoolctl.OpenBLASController._SHARED_STATE.controlling_thread is None
+    if has_controlling_thread:
+        assert threadpoolctl.OpenBLASController._SHARED_STATE.controlling_thread is None
 
     # Fork reset clears cached controller & refcount cleanly.
     _vector_store._reset_blas_after_fork()
