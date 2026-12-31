@@ -65,8 +65,44 @@ MAX_GATHER_RUNS_PER_GIB = 2000
 #: Minimum scan bytes before parallelising across worker threads.
 PARALLEL_MIN_BYTES = 1 << 20
 
-#: Default scan parallelism: half the logical CPUs, minimum 1.
-DEFAULT_SCAN_THREADS = max(1, (os.cpu_count() or 1) // 2)
+
+def _effective_cpu_count() -> int:
+    """Return usable CPU count, respecting Linux cgroup v2 and v1 quotas.
+
+    Inside OpenShift/Kubernetes containers ``os.cpu_count()`` reports the host
+    node's full core count rather than the pod's ``limits.cpu`` quota, which
+    would otherwise oversubscribe scan threads and trigger cgroup throttling.
+    """
+    host = os.cpu_count() or 1
+    cgroup_cpus: Optional[int] = None
+    # cgroup v2: "/sys/fs/cgroup/cpu.max" -> "<quota> <period>" or "max <period>"
+    try:
+        with open("/sys/fs/cgroup/cpu.max", encoding="utf-8") as f:
+            parts = f.read().strip().split()
+        if len(parts) >= 2 and parts[0] != "max":
+            quota, period = int(parts[0]), int(parts[1])
+            if quota > 0 and period > 0:
+                cgroup_cpus = max(1, (quota + period - 1) // period)
+    except (OSError, ValueError):
+        pass
+    # cgroup v1 fallback
+    if cgroup_cpus is None:
+        try:
+            with open("/sys/fs/cgroup/cpu/cpu.cfs_quota_us", encoding="utf-8") as fq:
+                quota = int(fq.read().strip())
+            with open("/sys/fs/cgroup/cpu/cpu.cfs_period_us", encoding="utf-8") as fp:
+                period = int(fp.read().strip())
+            if quota > 0 and period > 0:
+                cgroup_cpus = max(1, (quota + period - 1) // period)
+        except (OSError, ValueError):
+            pass
+    if cgroup_cpus is not None:
+        return max(1, min(host, cgroup_cpus))
+    return max(1, host)
+
+
+#: Default scan parallelism: half the effective logical CPUs (cgroup-aware), minimum 1.
+DEFAULT_SCAN_THREADS = max(1, _effective_cpu_count() // 2)
 
 _HAS_POSITIONAL_IO = hasattr(os, "preadv") and hasattr(os, "pwritev")
 _HAS_FADVISE = hasattr(os, "posix_fadvise")
@@ -402,6 +438,10 @@ class VectorStore:
         dim: int,
         dtype: str = "float32",
         scan_threads: Optional[int] = None,
+        *,
+        read_only: bool = False,
+        scan_pool_provider: Optional[Callable[[], ThreadPoolExecutor]] = None,
+        shared_pool_tls: Optional[threading.local] = None,
     ):
         if dtype not in DTYPES:
             raise ValueError(f"Unsupported dtype {dtype!r}; expected one of {sorted(DTYPES)}")
@@ -418,7 +458,8 @@ class VectorStore:
         self._scan_count_lock = threading.Lock()
         self._pid = os.getpid()
         self._closed = False
-        self._read_only = False
+        self._force_read_only = bool(read_only)
+        self._read_only = bool(read_only)
         self._generation = 0
         self._active_scans = 0
 
@@ -428,7 +469,9 @@ class VectorStore:
         self._read_pool: queue.LifoQueue = queue.LifoQueue(maxsize=self._max_read_pool)
 
         self._scan_pool: Optional[ThreadPoolExecutor] = None
-        self._pool_tls = threading.local()
+        self._scan_pool_provider = scan_pool_provider
+        self._using_shared_tls = shared_pool_tls is not None
+        self._pool_tls = shared_pool_tls if shared_pool_tls is not None else threading.local()
 
         self._tracked_handles: list = [self._ref_handle]
         self._tracked_pools: list = []
@@ -442,6 +485,9 @@ class VectorStore:
         )
 
     def _open(self):
+        if self._force_read_only:
+            self._read_only = True
+            return open(self.path, "rb", buffering=0)
         if not os.path.exists(self.path):
             with open(self.path, "ab"):
                 pass
@@ -497,7 +543,8 @@ class VectorStore:
         self._ref_handle = new_ref
         self._drain_read_pool()
         self._scan_pool = None
-        self._pool_tls = threading.local()
+        if not self._using_shared_tls:
+            self._pool_tls = threading.local()
         self._tracked_handles[:] = [new_ref]
         self._tracked_pools.clear()
         if old_ref is not None:
@@ -579,8 +626,13 @@ class VectorStore:
                     pass
 
     def _get_scan_pool(self) -> ThreadPoolExecutor:
-        """Lazily create a reusable thread pool for parallel scans."""
+        """Lazily create a reusable thread pool (or use a caller-shared pool) for parallel scans."""
         _ = self._file
+        if self._scan_pool_provider is not None:
+            with self._pool_lock:
+                if self._closed:
+                    raise ValueError("VectorStore is closed.")
+            return self._scan_pool_provider()
         with self._pool_lock:
             if self._closed:
                 raise ValueError("VectorStore is closed.")
@@ -683,7 +735,8 @@ class VectorStore:
 
         with self._io_lock, self._pool_lock:
             self._drain_read_pool()
-            self._pool_tls = threading.local()
+            if not self._using_shared_tls:
+                self._pool_tls = threading.local()
             if not self._handle.closed and not self._read_only and os.getpid() == self._pid:
                 try:
                     self._handle.flush()
@@ -839,11 +892,34 @@ class VectorStore:
                 self._pwrite(run_start * rb, w_view[pos * rb : (pos + run_len) * rb])
                 pos += run_len
 
-    def read(self, rows: np.ndarray) -> np.ndarray:
-        """Read the given rows, in the order asked, as a float32 matrix."""
+    def write_raw(self, start_row: int, raw: np.ndarray) -> None:
+        """Write contiguous pre-encoded ``self.dtype`` rows starting at ``start_row``."""
+        self._require_writable()
+        if isinstance(start_row, bool) or not isinstance(start_row, (int, np.integer)):
+            raise ValueError(f"start_row must be a non-negative integer, got {start_row!r}.")
+        start_idx = int(start_row)
+        if start_idx < 0:
+            raise ValueError(f"start_row cannot be negative, got {start_idx}.")
+        raw = np.asarray(raw)
+        if raw.ndim != 2 or raw.shape[1] != self.dim or raw.dtype != self.dtype:
+            raise ValueError(
+                f"Expected raw array of shape (N, {self.dim}) and dtype {self.dtype}, "
+                f"got {raw.shape} / {raw.dtype}."
+            )
+        if raw.shape[0] == 0:
+            return
+        raw_c = np.ascontiguousarray(raw)
+        self.reserve(start_idx + int(raw_c.shape[0]))
+        step = self.chunk_rows
+        for pos in range(0, raw_c.shape[0], step):
+            end = min(pos + step, raw_c.shape[0])
+            self._pwrite((start_idx + pos) * self.row_bytes, memoryview(raw_c[pos:end]).cast("B"))
+
+    def read_raw(self, rows: np.ndarray) -> np.ndarray:
+        """Read the given rows in requested order as raw on-disk ``self.dtype`` (no decode/drift)."""
         rows = self._check_rows(rows)
         if rows.size == 0:
-            return np.zeros((0, self.dim), dtype=np.float32)
+            return np.zeros((0, self.dim), dtype=self.dtype)
 
         with self._checkout_read_handle() as handle:
             is_sorted = rows.size == 1 or bool(np.all(np.diff(rows) >= 0))
@@ -860,7 +936,7 @@ class VectorStore:
                         None,
                     )
                     position += length
-                return self._decode(raw)
+                return raw
 
             order = np.argsort(rows, kind="stable")
             raw = np.empty((rows.size, self.dim), dtype=self.dtype)
@@ -876,10 +952,16 @@ class VectorStore:
                 )
                 position += length
 
-            decoded = self._decode(raw)
             inv = np.empty(order.size, dtype=np.int64)
             inv[order] = np.arange(order.size, dtype=np.int64)
-            return decoded[inv]
+            return raw[inv]
+
+    def read(self, rows: np.ndarray) -> np.ndarray:
+        """Read the given rows, in the order asked, as a float32 matrix."""
+        raw = self.read_raw(rows)
+        if raw.shape[0] == 0:
+            return np.zeros((0, self.dim), dtype=np.float32)
+        return self._decode(raw)
 
     def _check_rows(self, rows: np.ndarray) -> np.ndarray:
         """Row numbers must be 1-D whole non-negative integers."""
@@ -1143,7 +1225,7 @@ class VectorStore:
 
     def _pool_worker_buffers(self, rows_cap: int) -> Tuple[np.ndarray, Optional[np.ndarray], np.ndarray]:
         """Reusable buffers cached ONLY on persistent ``_scan_pool`` worker threads."""
-        key = (rows_cap, self._pid)
+        key = (rows_cap, self.dim, self.dtype_name, self._pid)
         cached = getattr(self._pool_tls, "scan_bufs", None)
         if cached is not None and cached[0] == key:
             return cached[1], cached[2], cached[3]

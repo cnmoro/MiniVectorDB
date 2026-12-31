@@ -31,8 +31,11 @@ from ._metadata_store import (
     _as_clauses,
     decode as decode_json,
     encode,
+    environment_override,
+    is_network_storage,
     validate_filter_tree,
 )
+from ._segment_store import SEGMENTS_DIR, STORAGE_CONFIG_FILE, SegmentStorage
 from ._vector_store import CHUNK_BYTES, DEFAULT_SCAN_THREADS, DTYPES, VectorStore, normalize
 from .rerank import autocut as autocut_scores
 from .rerank import hybrid_rerank
@@ -162,7 +165,8 @@ class _SyncState:
 
 def _cleanup_database(
     vector_store_ref: List[Optional[VectorStore]],
-    metadata_store: MetadataStore,
+    metadata_store: Optional[MetadataStore],
+    segment_store: Optional[SegmentStorage],
     temp_path: Optional[str],
 ) -> None:
     """Close file handles & SQLite connections before removing a temp directory."""
@@ -173,12 +177,74 @@ def _cleanup_database(
         except Exception:  # pragma: no cover
             pass
         vector_store_ref[0] = None
-    try:
-        metadata_store.close()
-    except Exception:  # pragma: no cover
-        pass
+    if metadata_store is not None:
+        try:
+            metadata_store.close()
+        except Exception:  # pragma: no cover
+            pass
+    if segment_store is not None:
+        try:
+            segment_store.close()
+        except Exception:  # pragma: no cover
+            pass
     if temp_path is not None:
         shutil.rmtree(temp_path, ignore_errors=True)
+
+
+def _detect_shared_storage(path: str, shared_storage: Optional[bool]) -> bool:
+    """Decide whether ``path`` should use lock-free immutable shared-storage segments."""
+    storage_json = os.path.join(path, STORAGE_CONFIG_FILE)
+    segments_dir = os.path.join(path, SEGMENTS_DIR)
+    legacy_meta = os.path.join(path, METADATA_FILE)
+
+    has_segments_layout = os.path.exists(storage_json)
+    if not has_segments_layout and os.path.isdir(segments_dir):
+        if not os.path.exists(legacy_meta):
+            # Existing segments/ without legacy metadata.sqlite3 (e.g. ROX missing storage.json)
+            has_segments_layout = True
+        else:
+            # If legacy metadata.sqlite3 also exists (e.g. aborted migration left empty segments/),
+            # treat as segments mode ONLY when at least one segment file was actually published.
+            try:
+                has_segments_layout = any(
+                    entry.name.endswith((".seg", ".sseg"))
+                    for entry in os.scandir(segments_dir)
+                )
+            except OSError:
+                has_segments_layout = False
+
+    if has_segments_layout:
+        if shared_storage is False:
+            raise RuntimeError(
+                f"{path} uses immutable shared-storage segments and cannot be opened in local WAL mode."
+            )
+        return True
+
+    requested = environment_override() if shared_storage is None else shared_storage
+    if requested is not None:
+        return bool(requested)
+
+    # Check if an existing legacy metadata.sqlite3 already recorded shared_storage=True
+    # (if False, still fall through to is_network_storage() in case a local DB was moved to NFS!).
+    if os.path.exists(legacy_meta):
+        try:
+            conn = sqlite3.connect(legacy_meta, timeout=5.0, isolation_level=None)
+            try:
+                has_cfg = conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'config'"
+                ).fetchone()
+                if has_cfg:
+                    row = conn.execute(
+                        "SELECT value FROM config WHERE key = 'shared_storage'"
+                    ).fetchone()
+                    if row is not None and bool(decode_json(row[0])):
+                        return True
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            pass
+
+    return is_network_storage(path)
 
 
 def _validate_metadatas(metadatas: Sequence[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -226,9 +292,16 @@ class VectorDatabase:
 
         self.metadata_store: Optional[MetadataStore] = None  # type: ignore[assignment]
         self.vector_store: Optional[VectorStore] = None
+        self._segment_store: Optional[SegmentStorage] = None
+        self.storage_mode: str = "wal"
+        self._dimension: Optional[int] = None
         self._vector_store_ref: List[Optional[VectorStore]] = [None]
         try:
-            os.makedirs(self.path, exist_ok=True)
+            try:
+                os.makedirs(self.path, exist_ok=True)
+            except OSError:
+                if not os.path.isdir(self.path):
+                    raise
             self._rwlock = _RWLock()
             self.lock = self._rwlock
             self._write_lock = threading.RLock()
@@ -240,8 +313,37 @@ class VectorDatabase:
                 max(1, int(scan_threads)) if scan_threads is not None else DEFAULT_SCAN_THREADS
             )
 
+            use_shared = _detect_shared_storage(self.path, shared_storage)
+            if use_shared:
+                self._segment_store = SegmentStorage(
+                    self.path,
+                    dtype=dtype,
+                    dimension=dimension,
+                    slot_reuse_delay=slot_reuse_delay,
+                    auto_compact=auto_compact,
+                    scan_threads=self.scan_threads,
+                )
+                self.dtype = self._segment_store.dtype
+                self.dimension = self._segment_store.dimension
+                self.storage_mode = "segments"
+                self._version: Optional[Tuple[int, int]] = None
+                self._row_bound = 0
+                self._active: Optional[np.ndarray] = None
+                self._has_free_rows = False
+                self._state: Optional[_SyncState] = None
+                self._cleanup = weakref.finalize(
+                    self,
+                    _cleanup_database,
+                    self._vector_store_ref,
+                    None,
+                    self._segment_store,
+                    self.path if self._temporary else None,
+                )
+                return
+
+            self.storage_mode = "wal"
             self.metadata_store = MetadataStore(
-                os.path.join(self.path, METADATA_FILE), shared_storage=shared_storage
+                os.path.join(self.path, METADATA_FILE), shared_storage=False
             )
             stored_dtype = self.metadata_store.get_config("dtype")
             stored_dimension = self.metadata_store.get_config("dimension")
@@ -260,14 +362,15 @@ class VectorDatabase:
                 _cleanup_database,
                 self._vector_store_ref,
                 self.metadata_store,
+                None,
                 self.path if self._temporary else None,
             )
 
-            self._version: Optional[Tuple[int, int]] = None
+            self._version = None
             self._row_bound = 0
-            self._active: Optional[np.ndarray] = None
+            self._active = None
             self._has_free_rows = False
-            self._state: Optional[_SyncState] = None
+            self._state = None
             if self.dimension is not None:
                 self._open_vector_store()
             self._sync()
@@ -284,14 +387,34 @@ class VectorDatabase:
                     self.metadata_store.close()
                 except Exception:  # pragma: no cover
                     pass
+            if self._segment_store is not None:
+                try:
+                    self._segment_store.close()
+                except Exception:  # pragma: no cover
+                    pass
             if self._temporary:
                 shutil.rmtree(self.path, ignore_errors=True)
             raise
 
     @property
     def shared_storage(self) -> bool:
-        """Whether the database is treated as reachable from other machines."""
+        """Whether the database uses lock-free shared-storage immutable segments."""
+        if self.storage_mode == "segments" or self._segment_store is not None:
+            return True
+        if self.metadata_store is None:
+            return False
         return self.metadata_store.shared_storage
+
+    @property
+    def dimension(self) -> Optional[int]:
+        """Vector dimensionality, or ``None`` until fixed or first vector is written."""
+        if self._segment_store is not None:
+            return self._segment_store.dimension
+        return self._dimension
+
+    @dimension.setter
+    def dimension(self, value: Optional[int]) -> None:
+        self._dimension = value
 
     def _ensure_open(self) -> None:
         if self._closed:
@@ -429,6 +552,13 @@ class VectorDatabase:
         unique_ids, encoded_uids, vectors, metadatas = self._check_batch(unique_ids, embeddings, metadatas)
         if not unique_ids:
             return
+        if self.storage_mode == "segments":
+            with self._rwlock.read_lock():
+                self._ensure_open()
+                assert self._segment_store is not None
+                self._segment_store.store_embeddings_batch(unique_ids, encoded_uids, vectors, metadatas)
+                self.dimension = self._segment_store.dimension
+            return
 
         with self._writer_guard(may_init_store=True):
             prev_dim, prev_vs = self.dimension, self.vector_store
@@ -458,6 +588,13 @@ class VectorDatabase:
         """Store many embeddings, replacing any id that is already there."""
         unique_ids, encoded_uids, vectors, metadatas = self._check_batch(unique_ids, embeddings, metadatas)
         if not unique_ids:
+            return
+        if self.storage_mode == "segments":
+            with self._rwlock.read_lock():
+                self._ensure_open()
+                assert self._segment_store is not None
+                self._segment_store.upsert_embeddings_batch(unique_ids, encoded_uids, vectors, metadatas)
+                self.dimension = self._segment_store.dimension
             return
 
         with self._writer_guard(may_init_store=True):
@@ -533,6 +670,13 @@ class VectorDatabase:
         encoded_uids = [encode(unique_id) for unique_id in unique_ids]
         if len(set(encoded_uids)) != len(unique_ids):
             raise ValueError("Duplicate unique IDs in the same batch.")
+        if self.storage_mode == "segments":
+            with self._rwlock.read_lock():
+                self._ensure_open()
+                assert self._segment_store is not None
+                self._segment_store.update_embeddings_batch(unique_ids, encoded_uids, vectors, metadatas)
+                self.dimension = self._segment_store.dimension
+            return
 
         with self._writer_guard(may_init_store=(vectors is not None)):
             prev_dim, prev_vs = self.dimension, self.vector_store
@@ -604,12 +748,21 @@ class VectorDatabase:
                 raise ValueError("Embeddings cannot contain NaN or infinite values.")
         # Read only committed dimension (from _state or SQLite config under read_lock)
         # so an uncommitted failing first write cannot leak its provisional dimension.
-        state = self._state
-        expected = state.dimension if state is not None else None
-        if expected is None:
+        if self.storage_mode == "segments":
             with self._rwlock.read_lock():
                 self._ensure_open()
-                expected = self.metadata_store.get_config("dimension")
+                assert self._segment_store is not None
+                expected = self._segment_store.dimension
+                if expected is None:
+                    snap = self._segment_store._sync()
+                    expected = snap.dimension
+        else:
+            state = self._state
+            expected = state.dimension if state is not None else None
+            if expected is None:
+                with self._rwlock.read_lock():
+                    self._ensure_open()
+                    expected = self.metadata_store.get_config("dimension")
         if expected is not None and vectors.shape[1] != expected:
             raise ValueError(f"Expected {expected}-dimensional embeddings, got {vectors.shape[1]}.")
         return vectors
@@ -653,6 +806,12 @@ class VectorDatabase:
         if not unique_ids:
             return
         encoded_uids = [encode(unique_id) for unique_id in unique_ids]
+        if self.storage_mode == "segments":
+            with self._rwlock.read_lock():
+                self._ensure_open()
+                assert self._segment_store is not None
+                self._segment_store.delete_embeddings_batch(unique_ids, encoded_uids)
+            return
         with self._writer_guard(may_init_store=False):
             with self.metadata_store.transaction():
                 existing = self.metadata_store.existing_uids(encoded_uids, pre_encoded=True)
@@ -671,6 +830,8 @@ class VectorDatabase:
     def holes(self) -> int:
         with self._rwlock.read_lock():
             self._ensure_open()
+            if self._segment_store is not None:
+                return self._segment_store.holes()
             state = self._sync()
             return max(0, state.row_bound - self.metadata_store.count())
 
@@ -687,6 +848,11 @@ class VectorDatabase:
 
     def compact(self) -> int:
         """Close gaps left by deletions/updates and shrink ``vectors.bin`` in O(1) RAM."""
+        if self.storage_mode == "segments":
+            with self._rwlock.read_lock():
+                self._ensure_open()
+                assert self._segment_store is not None
+                return self._segment_store.compact()
         moved = 0
         with self._writer_guard(may_init_store=True, exclusive=True):
             with self.metadata_store.transaction():
@@ -733,6 +899,8 @@ class VectorDatabase:
         """Return the stored vector for an id, as a unit vector."""
         with self._rwlock.read_lock():
             self._ensure_open()
+            if self._segment_store is not None:
+                return self._segment_store.get_vector(unique_id)
             for _ in range(GET_VECTOR_ATTEMPTS):
                 state = self._sync()
                 v_before = state.version
@@ -769,6 +937,8 @@ class VectorDatabase:
     def get_metadata(self, unique_id: Any) -> Dict[str, Any]:
         with self._rwlock.read_lock():
             self._ensure_open()
+            if self._segment_store is not None:
+                return self._segment_store.get_metadata(unique_id)
             metadata = self.metadata_store.metadata_for(unique_id)
             if metadata is None:
                 raise ValueError("Unique ID does not exist.")
@@ -776,6 +946,19 @@ class VectorDatabase:
 
     def iter_entries(self) -> Iterable[Tuple[Any, Dict[str, Any]]]:
         """Iterate over ``(unique_id, metadata)`` pairs without loading them all."""
+        if self.storage_mode == "segments":
+            after_uid: Optional[str] = None
+            page_size = 1000
+            while True:
+                with self._rwlock.read_lock():
+                    self._ensure_open()
+                    assert self._segment_store is not None
+                    page = self._segment_store.iter_entries_page(after_uid, page_size)
+                if not page:
+                    return
+                for uid_enc, meta in page:
+                    yield decode_json(uid_enc), meta
+                after_uid = page[-1][0]
         last_uid = ""
         page_size = 1000
         while True:
@@ -795,11 +978,15 @@ class VectorDatabase:
     def __len__(self) -> int:
         with self._rwlock.read_lock():
             self._ensure_open()
+            if self._segment_store is not None:
+                return self._segment_store.count()
             return self.metadata_store.count()
 
     def __contains__(self, unique_id: Any) -> bool:
         with self._rwlock.read_lock():
             self._ensure_open()
+            if self._segment_store is not None:
+                return self._segment_store.contains(unique_id)
             return self.metadata_store.contains(unique_id)
 
     # -- searching ---------------------------------------------------------
@@ -834,6 +1021,17 @@ class VectorDatabase:
 
         with self._rwlock.read_lock():
             self._ensure_open()
+            if self._segment_store is not None:
+                res = self._segment_store.find_most_similar(
+                    query_arr,
+                    metadata_filter=metadata_filter,
+                    exclude_filter=exclude_filter,
+                    or_filters=or_filters,
+                    k=k,
+                    autocut=autocut,
+                )
+                self.dimension = self._segment_store.dimension
+                return res
             for _ in range(SEARCH_ATTEMPTS):
                 state = self._sync()
                 found = self._search_once(state, query_arr, metadata_filter, exclude_filter, or_filters, k)
@@ -1065,6 +1263,12 @@ class VectorDatabase:
     # -- lifecycle ---------------------------------------------------------
 
     def flush(self) -> None:
+        if self.storage_mode == "segments":
+            with self._rwlock.read_lock():
+                self._ensure_open()
+                assert self._segment_store is not None
+                self._segment_store.flush()
+            return
         with self._writer_guard(may_init_store=False):
             if self.vector_store is not None:
                 self.vector_store.sync()
@@ -1074,11 +1278,15 @@ class VectorDatabase:
             if self._closed:
                 return
             self._closed = True
+            if self._segment_store is not None:
+                self._segment_store.close()
+                self._segment_store = None
             if self.vector_store is not None:
                 self.vector_store.close()
                 self.vector_store = None
                 self._vector_store_ref[0] = None
-            self.metadata_store.close()
+            if self.metadata_store is not None:
+                self.metadata_store.close()
             self._state = None
             self._cleanup()
 

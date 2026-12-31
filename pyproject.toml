@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "minivectordb-ooc"
-version = "3.4.1"
+version = "3.5.0"
 authors = [
   { name="Carlo Moro", email="cnmoro@gmail.com" },
 ]

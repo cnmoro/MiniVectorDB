@@ -183,21 +183,22 @@ An instance is also safe to share between threads, so a thread pool and a proces
 
 What a search does **not** promise is a frozen snapshot: entries another process deletes or updates while the search is reading can leave it returning fewer than `k` results. What it does promise is that every result is an entry that existed, carrying the score of the vector that entry holds and the metadata document that belongs to it — never one entry's score beside another's document.
 
-#### Shared volumes
+#### Shared volumes (Kubernetes / OpenShift RWX, NFSv3 `nolock`, CephFS, CIFS)
 
-Pods on one ReadWriteMany volume work the same way, with one difference: SQLite's write-ahead log needs shared memory that only exists on a single machine, so on shared storage MiniVectorDB journals to a rollback file instead and flushes every write.
+Pods sharing a single `ReadWriteMany` (RWX) volume — including auto-scaled API replicas with no inter-pod coordination and storage drivers without reliable POSIX `fcntl` locking (such as NFSv3 mounted with `nolock`, NFSv4, CephFS/ODF, GlusterFS, CIFS, or custom CSI/FUSE mounts) — automatically switch to MiniVectorDB's **lock-free immutable-segment out-of-core engine** (`db.storage_mode == "segments"`):
 
-Which mode to use is decided **the safe way round**. A volume counts as local only when its filesystem is one a single machine mounts on its own disks (`ext4`, `xfs`, `btrfs`, `zfs`, `overlay`, `tmpfs` and the like). Anything else counts as shared: NFS, CIFS and CephFS, but equally a FUSE driver or a CSI driver that reports a name of its own — the kind of mount an OpenShift claim can appear as. Guessing "local" is the answer that corrupts data when it is wrong, so an unrecognized volume is never guessed to be local; the cost of not knowing is some write speed.
+* **Zero `fcntl` locks & zero in-place mutation.** No published file is ever modified in place and no two pods ever write to the same file. Small writes (`<= 256` rows) publish a single compact binary `.sseg` file (`fsync` + atomic `os.replace`); larger writes and compactions stream out-of-core into immutable `.vec` + `.sqlite` v2 segments opened by every pod with `?mode=ro&immutable=1` — zero filesystem locks, zero WAL/shm files, and native read-only (`ROX`) mount support.
+* **Deterministic conflict resolution & crash safety.** Every record and delete tombstone carries a monotonic Hybrid Logical Clock version preserved across compactions. Tombstones retain their original filesystem-clock creation timestamp for `slot_reuse_delay` (default 300 s) so concurrent compactions or slow in-flight writes cannot resurrect deleted rows, and bottom-up filesystem-clock garbage collection cleans superseded segments and crash orphans safely even under pod wall-clock skew.
+* **Strict O(1) RAM out-of-core compaction & cgroup CPU detection.** Tiered streaming k-way merge compaction runs in bounded memory (`CHUNK_BYTES`), respects `MINIVECTORDB_TMPDIR` (and automatically avoids RAM-backed `/tmp` `tmpfs` mounts), and automatically reads Linux cgroup v2/v1 CPU quotas when choosing default `scan_threads`.
+* **100% automatic detection & migration.** A volume counts as local (`storage_mode == "wal"`) only when its filesystem is a known single-host disk (`ext4`, `xfs`, `btrfs`, `zfs`, `overlay`, `tmpfs`, `ntfs`, etc.). Any network, distributed, or unrecognized mount automatically activates `storage_mode == "segments"`, and existing legacy single-file databases auto-migrate read-only in O(1) RAM on first open (refusing safely if an active local WAL process still holds the legacy database open).
 
-The answer is recorded in the database the first time it is created, so every process that opens it afterwards journals the same way, whatever each one detects.
-
-You can decide instead of leaving it to detection, either in the code:
+You can also explicitly force shared-segment mode in code:
 
 ```python
 db = VectorDatabase("/mnt/shared/index", shared_storage=True)
 ```
 
-or, when the application cannot be changed, in the deployment:
+or via environment variable in your deployment manifest:
 
 ```yaml
 env:
@@ -205,11 +206,7 @@ env:
     value: "1"
 ```
 
-Either one also corrects a database that was created with the wrong answer. If a database is already open in write-ahead log mode when a process asks for shared storage, opening it fails with an explicit error rather than proceeding unsafely.
-
-**Set it yourself whenever you can.** Detection is a fallback, and the one case it cannot see is a volume that looks like an ordinary disk but is reachable from more than one machine.
-
-The volume must also support POSIX file locking, which is what serializes the writers. NFSv4 provides it; an NFSv3 export mounted with `nolock`, or any filesystem where `flock`/`fcntl` locks are ignored, cannot safely take concurrent writers from more than one node. If you cannot guarantee locking, keep writes on one pod and mount the volume read-only elsewhere (already-migrated v2 databases open read-only cleanly).
+Once a directory uses immutable segments (`storage.json` / `segments/`), every pod that opens it afterwards automatically uses the same mode regardless of what its local filesystem reports.
 
 ### **Updates and deletions**
 
@@ -411,7 +408,7 @@ db.flush()                        # writes are committed as they happen
 db.close()                        # or use VectorDatabase(...) as a context manager
 ```
 
-`shared_storage` is detected from the filesystem when left out; `slot_reuse_delay` is how many seconds a deleted row slot is kept out of use; `auto_compact` is the share of unused slots that triggers compaction; `scan_threads` sets worker threads for parallel chunked scans within the fixed 8 MB buffer ceiling (defaults to `max(1, os.cpu_count() // 2)`).
+`shared_storage` is detected from the filesystem when left out (`db.storage_mode` reports `"wal"` on local disks or `"segments"` on shared/RWX storage); `slot_reuse_delay` is how many seconds a deleted row slot or tombstone is retained before reuse/purge; `auto_compact` is the share of unused slots/tombstones that triggers compaction (`0` disables auto-compaction); `scan_threads` sets worker threads for parallel chunked scans within the fixed 8 MB buffer ceiling (defaults to `max(1, effective_cpu_count // 2)`, respecting Linux cgroup v2/v1 CPU quotas).
 
 Ids may be any JSON-encodable value: integers, strings, floats or booleans. A database instance is safe to share between threads.
 

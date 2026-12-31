@@ -28,6 +28,8 @@ from urllib.parse import quote as url_quote
 
 import numpy as np
 
+from ._vector_store import _effective_cpu_count
+
 SCHEMA_VERSION = 2
 
 #: Value kind codes stored in ``meta_index.kind``.
@@ -69,8 +71,11 @@ CREATE INDEX IF NOT EXISTS free_rows_freed_at ON free_rows (freed_at, row);
 #: Bounded SQLite page cache per pooled connection (16 MiB) for OOC predictability.
 SQLITE_CACHE_KB = -16000
 
-#: Maximum idle read connections kept in the bounded reader pool.
-MAX_READ_POOL = max(8, (os.cpu_count() or 4))
+#: Smaller SQLite page cache for immutable multi-segment stores (8 MiB per reader).
+SQLITE_IMMUTABLE_CACHE_KB = -8000
+
+#: Maximum idle read connections kept in the bounded reader pool (cgroup-aware).
+MAX_READ_POOL = max(8, _effective_cpu_count())
 
 #: Maximum row IDs materialized in RAM for a single filter before switching
 #: to chunk-scoped O(chunk_rows) streaming evaluation (250k int64 = 2 MiB).
@@ -138,6 +143,17 @@ def synchronized(method):
     return wrapper
 
 
+def _normalize_dict_keys(value: Any) -> Any:
+    """Recursively coerce nested dict keys to str so sort_keys matches post-JSON order."""
+    if isinstance(value, dict):
+        return {str(k): _normalize_dict_keys(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_normalize_dict_keys(v) for v in value]
+    if isinstance(value, tuple):
+        return [_normalize_dict_keys(v) for v in value]
+    return value
+
+
 def encode(value: Any) -> str:
     """JSON-encode a value so equality and ordering are type-aware."""
     t = type(value)
@@ -158,6 +174,16 @@ def encode(value: Any) -> str:
     if value is None:
         return "null"
     try:
+        if t is dict:
+            # Coerce any non-string keys to str before sorting so pre- and post-JSON
+            # round-trip encodings (e.g. {10: "a", 2: "b"}) stay 100% identical.
+            if any(type(k) is not str for k in value) or any(
+                isinstance(v, (dict, list, tuple)) for v in value.values()
+            ):
+                value = _normalize_dict_keys(value)
+        elif t in (list, tuple):
+            if any(isinstance(v, (dict, list, tuple)) for v in value):
+                value = _normalize_dict_keys(value)
         return json.dumps(value, sort_keys=True, ensure_ascii=False)
     except TypeError as error:
         raise ValueError(
@@ -363,12 +389,18 @@ def _multi_insert(
         conn.execute(f"{sql_prefix} VALUES {ph}", flat)
 
 
-def _sqlite_ro_uri(path: str) -> str:
-    """Build an RFC-compliant SQLite read-only file URI so reads never create deleted files."""
+def _sqlite_ro_uri(path: str, *, immutable: bool = False) -> str:
+    """Build an RFC-compliant SQLite read-only file URI so reads never create deleted files.
+
+    When ``immutable=True``, sets ``immutable=1`` so SQLite acquires zero
+    filesystem locks (``fcntl``) and ignores journals — safe on NFSv3 ``nolock``,
+    CIFS, FUSE, and read-only (``ROX``) mounts for immutable segment files.
+    """
     abs_path = os.path.abspath(path).replace("\\", "/")
     if not abs_path.startswith("/"):
         abs_path = "/" + abs_path
-    return f"file:{url_quote(abs_path, safe='/:')}?mode=ro"
+    suffix = "?mode=ro&immutable=1" if immutable else "?mode=ro"
+    return f"file:{url_quote(abs_path, safe='/:')}{suffix}"
 
 
 def _close_pool_and_conns(conns: List[sqlite3.Connection], rpool: queue.LifoQueue) -> None:
@@ -392,37 +424,51 @@ def _close_pool_and_conns(conns: List[sqlite3.Connection], rpool: queue.LifoQueu
 class MetadataStore:
     """Row identifiers, metadata documents and the v2 covering metadata index."""
 
-    def __init__(self, path: str, shared_storage: Optional[bool] = None):
+    def __init__(
+        self,
+        path: str,
+        shared_storage: Optional[bool] = None,
+        *,
+        immutable: bool = False,
+    ):
         self.path = path
         self.lock = threading.RLock()
         self._version_lock = threading.Lock()
         self._pool_lock = threading.Lock()
+        self._immutable = bool(immutable)
         self._requested_shared = environment_override() if shared_storage is None else shared_storage
-        self.shared_storage = False
-        self.journal_mode = "DELETE"
+        self.shared_storage = bool(immutable)
+        self.journal_mode = "IMMUTABLE" if immutable else "DELETE"
         self._local_version = 0
         self._pid = os.getpid()
         self._closed = False
         self._in_tx = threading.local()
         self._read_pool: queue.LifoQueue = queue.LifoQueue(maxsize=MAX_READ_POOL)
 
-        self._conn = self._connect()
-        try:
-            self._version_conn = self._open_raw_connection(cache_kb=-64, read_only=True)
-        except BaseException:
-            self._conn.close()
-            raise
-        self._open_connections: List[sqlite3.Connection] = [self._conn, self._version_conn]
+        if self._immutable:
+            self._conn = self._open_raw_connection(cache_kb=-64, read_only=True)
+            self._version_conn = self._conn
+            self._open_connections: List[sqlite3.Connection] = [self._conn]
+        else:
+            self._conn = self._connect()
+            try:
+                self._version_conn = self._open_raw_connection(cache_kb=-64, read_only=True)
+            except BaseException:
+                self._conn.close()
+                raise
+            self._open_connections = [self._conn, self._version_conn]
         self._finalizer = weakref.finalize(
             self, _close_pool_and_conns, self._open_connections, self._read_pool
         )
 
     def _open_raw_connection(
-        self, cache_kb: int = SQLITE_CACHE_KB, *, read_only: bool = False
+        self, cache_kb: Optional[int] = None, *, read_only: bool = False
     ) -> sqlite3.Connection:
-        if read_only:
+        if cache_kb is None:
+            cache_kb = SQLITE_IMMUTABLE_CACHE_KB if self._immutable else SQLITE_CACHE_KB
+        if read_only or self._immutable:
             connection = sqlite3.connect(
-                _sqlite_ro_uri(self.path),
+                _sqlite_ro_uri(self.path, immutable=self._immutable),
                 uri=True,
                 check_same_thread=False,
                 timeout=BUSY_TIMEOUT_SECONDS,
@@ -436,7 +482,8 @@ class MetadataStore:
                 isolation_level=None,
             )
         try:
-            connection.execute(f"PRAGMA busy_timeout = {int(BUSY_TIMEOUT_SECONDS * 1000)}")
+            if not self._immutable:
+                connection.execute(f"PRAGMA busy_timeout = {int(BUSY_TIMEOUT_SECONDS * 1000)}")
             connection.execute(f"PRAGMA cache_size = {cache_kb}")
             connection.execute("PRAGMA temp_store = MEMORY")
             return connection
@@ -608,12 +655,18 @@ class MetadataStore:
         if self._closed:
             self._pid = os.getpid()
             return
-        new_conn = self._connect()
-        try:
-            new_vconn = self._open_raw_connection(cache_kb=-64, read_only=True)
-        except BaseException:
-            new_conn.close()
-            raise
+        if self._immutable:
+            new_conn = self._open_raw_connection(cache_kb=-64, read_only=True)
+            new_vconn = new_conn
+            new_open = [new_conn]
+        else:
+            new_conn = self._connect()
+            try:
+                new_vconn = self._open_raw_connection(cache_kb=-64, read_only=True)
+            except BaseException:
+                new_conn.close()
+                raise
+            new_open = [new_conn, new_vconn]
         new_pool: queue.LifoQueue = queue.LifoQueue(maxsize=MAX_READ_POOL)
 
         self._local_version = 0
@@ -621,7 +674,7 @@ class MetadataStore:
         self._read_pool = new_pool
         self._conn = new_conn
         self._version_conn = new_vconn
-        self._open_connections[:] = [new_conn, new_vconn]
+        self._open_connections[:] = new_open
         self._finalizer.detach()
         self._finalizer = weakref.finalize(
             self, _close_pool_and_conns, self._open_connections, self._read_pool
@@ -694,7 +747,7 @@ class MetadataStore:
     def read_snapshot(self) -> Iterator[sqlite3.Connection]:
         """Hold a consistent SQLite ``BEGIN DEFERRED`` read snapshot on one connection."""
         with self._checkout_read_conn() as c:
-            if getattr(self._in_tx, "depth", 0) > 0 or c.in_transaction:
+            if self._immutable or getattr(self._in_tx, "depth", 0) > 0 or c.in_transaction:
                 yield c
                 return
             c.execute("BEGIN DEFERRED")
@@ -1636,10 +1689,7 @@ class MetadataStore:
     def close(self) -> None:
         with self.lock, self._version_lock, self._pool_lock:
             self._closed = True
-            if os.getpid() == self._pid:
-                _close_pool_and_conns(self._open_connections, self._read_pool)
-            else:
-                self._open_connections.clear()
+            _close_pool_and_conns(self._open_connections, self._read_pool)
             self._finalizer.detach()
 
 
@@ -1671,3 +1721,213 @@ def _index_rows(
 def _chunks(items: List[Any], size: int) -> Iterable[List[Any]]:
     for start in range(0, len(items), size):
         yield items[start : start + size]
+
+
+# -- exact in-memory filter evaluator (parity with SQLite v2 index) --------
+
+def _cmp_values(a: Any, op: str, b: Any) -> bool:
+    if op == ">":
+        return a > b
+    if op == ">=":
+        return a >= b
+    if op == "<":
+        return a < b
+    if op == "<=":
+        return a <= b
+    raise ValueError(f"Unsupported comparison operator: {op!r}")
+
+
+def _doc_field_rows(value: Any) -> List[Tuple[int, Optional[str], Optional[str], Optional[float]]]:
+    """Produce the exact same ``(kind, value, value_ci, num)`` tuples as ``_index_rows``."""
+    if isinstance(value, (list, tuple, set)):
+        if not value:
+            return [(KIND_JSON_LIST, None, None, None)]
+        out: List[Tuple[int, Optional[str], Optional[str], Optional[float]]] = []
+        for item in value:
+            if isinstance(item, str):
+                out.append((KIND_STR_LIST, item, item.casefold(), None))
+            else:
+                out.append((KIND_JSON_LIST, encode(item), None, _numeric(item)))
+        return out
+    if isinstance(value, str):
+        return [(KIND_STR_SCALAR, value, value.casefold(), None)]
+    return [(KIND_JSON_SCALAR, encode(value), None, _numeric(value))]
+
+
+def _match_eq(rows: Sequence[Tuple[int, Optional[str], Optional[str], Optional[float]]], operand: Any, cs: bool) -> bool:
+    if isinstance(operand, str):
+        if cs:
+            return any(k in (KIND_STR_SCALAR, KIND_STR_LIST) and v == operand for k, v, _, _ in rows)
+        needle = operand.casefold()
+        return any(k in (KIND_STR_SCALAR, KIND_STR_LIST) and vci == needle for k, _, vci, _ in rows)
+    enc = encode(operand)
+    return any(k in (KIND_JSON_SCALAR, KIND_JSON_LIST) and v == enc for k, v, _, _ in rows)
+
+
+def _match_in(rows: Sequence[Tuple[int, Optional[str], Optional[str], Optional[float]]], operand: Any, cs: bool) -> bool:
+    values = list(operand) if isinstance(operand, (list, tuple, set)) else [operand]
+    if not values:
+        return False
+    str_set = {v if cs else v.casefold() for v in values if isinstance(v, str)}
+    json_set = {encode(v) for v in values if not isinstance(v, str)}
+    for k, v, vci, _ in rows:
+        if k in (KIND_STR_SCALAR, KIND_STR_LIST):
+            if str_set and ((v in str_set) if cs else (vci in str_set)):
+                return True
+        elif json_set and v in json_set:
+            return True
+    return False
+
+
+def _match_contains(rows: Sequence[Tuple[int, Optional[str], Optional[str], Optional[float]]], operand: Any, cs: bool) -> bool:
+    if not isinstance(operand, str):
+        enc = encode(operand)
+        return any(k == KIND_JSON_LIST and v == enc for k, v, _, _ in rows)
+    if cs:
+        return any(
+            (k == KIND_STR_LIST and v == operand)
+            or (k == KIND_STR_SCALAR and v is not None and operand in v)
+            for k, v, _, _ in rows
+        )
+    needle = operand.casefold()
+    return any(
+        (k == KIND_STR_LIST and vci == needle)
+        or (k == KIND_STR_SCALAR and vci is not None and needle in vci)
+        for k, _, vci, _ in rows
+    )
+
+
+def _match_range(
+    rows: Sequence[Tuple[int, Optional[str], Optional[str], Optional[float]]],
+    bounds: Sequence[Tuple[str, Any, bool]],
+) -> bool:
+    num_bounds: List[Tuple[str, float]] = []
+    str_cs_bounds: List[Tuple[str, str]] = []
+    str_ci_bounds: List[Tuple[str, str]] = []
+    for cmp_op, operand, cs in bounds:
+        number = _numeric(operand)
+        if number is not None:
+            num_bounds.append((cmp_op, number))
+        elif isinstance(operand, str):
+            if cs:
+                str_cs_bounds.append((cmp_op, operand))
+            else:
+                str_ci_bounds.append((cmp_op, operand.casefold()))
+        else:
+            return False
+
+    if num_bounds:
+        scalar_ok = any(
+            k == KIND_JSON_SCALAR and num is not None and all(_cmp_values(num, op, val) for op, val in num_bounds)
+            for k, _, _, num in rows
+        )
+        list_ok = all(
+            any(k == KIND_JSON_LIST and num is not None and _cmp_values(num, op, val) for k, _, _, num in rows)
+            for op, val in num_bounds
+        )
+        if not (scalar_ok or list_ok):
+            return False
+
+    if str_cs_bounds:
+        scalar_ok = any(
+            k == KIND_STR_SCALAR and v is not None and all(_cmp_values(v, op, val) for op, val in str_cs_bounds)
+            for k, v, _, _ in rows
+        )
+        list_ok = all(
+            any(k == KIND_STR_LIST and v is not None and _cmp_values(v, op, val) for k, v, _, _ in rows)
+            for op, val in str_cs_bounds
+        )
+        if not (scalar_ok or list_ok):
+            return False
+
+    if str_ci_bounds:
+        scalar_ok = any(
+            k == KIND_STR_SCALAR and vci is not None and all(_cmp_values(vci, op, val) for op, val in str_ci_bounds)
+            for k, _, vci, _ in rows
+        )
+        list_ok = all(
+            any(k == KIND_STR_LIST and vci is not None and _cmp_values(vci, op, val) for k, _, vci, _ in rows)
+            for op, val in str_ci_bounds
+        )
+        if not (scalar_ok or list_ok):
+            return False
+
+    return True
+
+
+def _match_condition(meta: Dict[str, Any], key: str, condition: Any) -> bool:
+    present = key in meta
+    rows = _doc_field_rows(meta[key]) if present else ()
+
+    if not isinstance(condition, dict):
+        return present and _match_eq(rows, condition, cs=True)
+
+    case_sensitive = condition.get("$case_sensitive", True)
+    ops = [(op, val) for op, val in condition.items() if op != "$case_sensitive"]
+    if not case_sensitive:
+        ops = [(_CASE_INSENSITIVE_MAP.get(op, op), val) for op, val in ops]
+
+    range_bounds: List[Tuple[str, Any, bool]] = []
+    other_ops: List[Tuple[str, Any]] = []
+    for op, val in ops:
+        if op in _COMPARISONS:
+            range_bounds.append((_COMPARISONS[op], val, True))
+        elif op in _CI_COMPARISONS:
+            range_bounds.append((_CI_COMPARISONS[op], val, False))
+        else:
+            other_ops.append((op, val))
+
+    if range_bounds and (not present or not _match_range(rows, range_bounds)):
+        return False
+
+    for op, operand in other_ops:
+        if op == "$eq":
+            ok = present and _match_eq(rows, operand, cs=True)
+        elif op == "$ieq":
+            ok = present and _match_eq(rows, operand, cs=False)
+        elif op == "$ne":
+            ok = not (present and _match_eq(rows, operand, cs=True))
+        elif op == "$ine":
+            ok = not (present and _match_eq(rows, operand, cs=False))
+        elif op == "$in":
+            ok = present and _match_in(rows, operand, cs=True)
+        elif op == "$iin":
+            ok = present and _match_in(rows, operand, cs=False)
+        elif op == "$nin":
+            ok = not (present and _match_in(rows, operand, cs=True))
+        elif op == "$inin":
+            ok = not (present and _match_in(rows, operand, cs=False))
+        elif op == "$contains":
+            ok = present and _match_contains(rows, operand, cs=True)
+        elif op == "$icontains":
+            ok = present and _match_contains(rows, operand, cs=False)
+        elif op == "$exists":
+            ok = present if operand else (not present)
+        else:
+            raise ValueError(f"Invalid operator: {op}. Expected one of {', '.join(OPERATORS)}")
+        if not ok:
+            return False
+    return True
+
+
+def _match_clause(meta: Dict[str, Any], clause: Dict[str, Any]) -> bool:
+    return all(_match_condition(meta, key, cond) for key, cond in clause.items())
+
+
+def matches_filter(
+    meta: Dict[str, Any],
+    metadata_filter: Any = None,
+    exclude_filter: Any = None,
+    or_filters: Any = None,
+) -> bool:
+    """Evaluate metadata filters against a single document with exact SQLite v2 parity."""
+    for clause in _as_clauses(metadata_filter):
+        if not _match_clause(meta, clause):
+            return False
+    or_clauses = _as_clauses(or_filters)
+    if or_clauses and not any(_match_clause(meta, clause) for clause in or_clauses):
+        return False
+    for clause in _as_clauses(exclude_filter):
+        if _match_clause(meta, clause):
+            return False
+    return True

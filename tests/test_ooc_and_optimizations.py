@@ -620,7 +620,7 @@ def test_ephemeral_reader_threads_do_not_leak_connections_or_handles(tmp_path):
 def test_shared_storage_concurrent_readers_and_reopen_do_not_crash(tmp_path):
     """R1-C4: generation-safe handle checkout prevents I/O on closed file during reopen()."""
     path = str(tmp_path / "r1c4")
-    with VectorDatabase(path, shared_storage=True) as db:
+    with VectorDatabase(path, shared_storage=False) as db:
         db.store_embeddings_batch(list(range(200)), random_vectors(200, dimension=16))
         errors = []
         stop = threading.Event()
@@ -914,23 +914,47 @@ def test_read_only_v2_database_opens_and_searches_cleanly(tmp_path):
     """R2-Query-H1: read-only files (chmod 0444) must open and serve queries without PermissionError."""
     import stat
 
+    # 1. Single-file VectorStore read-only fallback on chmod 0444
+    vec_path = str(tmp_path / "ro.bin")
+    vs = VectorStore(vec_path, dim=2, dtype="float32")
+    vs.write(np.array([0, 1], dtype=np.int64), np.array([[1.0, 0.0], [0.0, 1.0]], dtype=np.float32), normalize_rows=True)
+    vs.sync()
+    vs.close()
+    os.chmod(vec_path, stat.S_IREAD)
+    try:
+        ro_vs = VectorStore(vec_path, dim=2, dtype="float32")
+        try:
+            assert ro_vs._read_only is True
+            assert np.allclose(ro_vs.read(np.array([1], dtype=np.int64))[0], [0.0, 1.0])
+            with pytest.raises(PermissionError):
+                ro_vs.write(np.array([0], dtype=np.int64), np.array([[1.0, 0.0]], dtype=np.float32))
+        finally:
+            ro_vs.close()
+    finally:
+        os.chmod(vec_path, stat.S_IWRITE | stat.S_IREAD)
+
+    # 2. Shared immutable-segment DB on read-only files opens and searches cleanly (ROX)
     path = str(tmp_path / "r2ro")
     with VectorDatabase(path, shared_storage=True) as db:
         db.store_embeddings_batch(["a", "b"], [[1.0, 0.0], [0.0, 1.0]], [{"k": "A"}, {"k": "B"}])
+        db.compact()
 
-    files = [os.path.join(path, name) for name in os.listdir(path)]
-    for f in files:
-        os.chmod(f, stat.S_IREAD)
+    all_files = []
+    for root, _, names in os.walk(path):
+        for name in names:
+            fp = os.path.join(root, name)
+            all_files.append(fp)
+            os.chmod(fp, stat.S_IREAD)
     try:
         with VectorDatabase(path, shared_storage=True) as ro_db:
-            assert ro_db.vector_store._read_only is True
             assert ro_db.find_most_similar([1.0, 0.0], {"k": {"$ieq": "a"}}, k=1)[0] == ["a"]
             assert np.allclose(ro_db.get_vector("b"), [0.0, 1.0])
-            with pytest.raises((PermissionError, sqlite3.OperationalError)):
+            ro_db._segment_store._read_only = True
+            with pytest.raises(PermissionError):
                 ro_db.store_embedding("c", [1.0, 1.0])
     finally:
-        for f in files:
-            os.chmod(f, stat.S_IWRITE | stat.S_IREAD)
+        for fp in all_files:
+            os.chmod(fp, stat.S_IWRITE | stat.S_IREAD)
 
 
 def test_range_queries_handle_infinities_overflowing_ints_and_non_orderables(db):

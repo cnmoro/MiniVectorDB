@@ -344,13 +344,16 @@ def test_local_storage_uses_a_write_ahead_log(persistent_db):
 def test_shared_storage_avoids_the_write_ahead_log(tmp_path):
     with VectorDatabase(str(tmp_path / "nfs"), shared_storage=True) as db:
         assert db.shared_storage is True
-        assert db.metadata_store.journal_mode == "TRUNCATE"
-        mode = db.metadata_store.conn.execute("PRAGMA journal_mode").fetchone()[0]
-        assert mode.lower() == "truncate"
+        assert db.storage_mode == "segments"
 
         db.store_embedding(1, [1.0, 0.0])
         ids, _, _ = db.find_most_similar([1.0, 0.0], k=1)
         assert ids == [1]
+        assert not any(
+            name.endswith(("-wal", "-shm"))
+            for _, _, files in os.walk(db.path)
+            for name in files
+        )
 
 
 @pytest.mark.skipif(not os.path.exists("/proc/self/mountinfo"), reason="needs Linux /proc/self/mountinfo")
@@ -386,7 +389,7 @@ def test_anything_not_a_local_disk_is_treated_as_shared(monkeypatch, tmp_path, f
     assert is_network_storage(str(tmp_path)) is True
     with VectorDatabase(str(tmp_path / "volume")) as db:
         assert db.shared_storage is True
-        assert db.metadata_store.journal_mode == "TRUNCATE"
+        assert db.storage_mode == "segments"
 
         db.store_embedding(1, [1.0, 0.0])
         assert db.find_most_similar([1.0, 0.0], k=1)[0] == [1]
@@ -421,7 +424,7 @@ def test_the_decision_is_recorded_for_every_process(monkeypatch, tmp_path):
     monkeypatch.setattr(_metadata_store, "filesystem_type", lambda p: "ext4")
     with VectorDatabase(path) as reopened:
         assert reopened.shared_storage is True
-        assert reopened.metadata_store.journal_mode == "TRUNCATE"
+        assert reopened.storage_mode == "segments"
         assert len(reopened) == 1
 
 
@@ -432,11 +435,14 @@ def test_an_explicit_argument_corrects_a_recorded_decision(tmp_path):
         assert db.metadata_store.journal_mode == "WAL"
 
     with VectorDatabase(path, shared_storage=True) as fixed:
-        assert fixed.metadata_store.journal_mode == "TRUNCATE"
+        assert fixed.shared_storage is True
+        assert fixed.storage_mode == "segments"
         assert len(fixed) == 1
 
     with VectorDatabase(path) as reopened:
         assert reopened.shared_storage is True  # the correction stuck
+        assert reopened.storage_mode == "segments"
+        assert len(reopened) == 1
 
 
 def test_a_database_held_in_wal_mode_refuses_to_open_as_shared(tmp_path):
