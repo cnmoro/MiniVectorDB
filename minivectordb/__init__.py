@@ -2,5 +2,5 @@
 from .embedding_model import EmbeddingModel
 from .vector_database import VectorDatabase
 
-__version__ = "3.4.0"
+__version__ = "3.4.1"
 __all__ = ["EmbeddingModel", "VectorDatabase", "__version__"]

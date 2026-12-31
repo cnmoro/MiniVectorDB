@@ -76,6 +76,10 @@ MAX_READ_POOL = max(8, (os.cpu_count() or 4))
 #: to chunk-scoped O(chunk_rows) streaming evaluation (250k int64 = 2 MiB).
 FILTER_RAM_ROWS = 250_000
 
+#: Upper row bound for single-step C ``group_concat`` aggregation (~2.5 MiB CSV),
+#: avoiding per-row Python GIL thrashing in multi-threaded SQLite reads.
+_GROUP_CONCAT_MAX_ROWS = 250_000
+
 #: Rows migrated per page when auto-upgrading a v1 database to v2 (O(1) RAM).
 MIGRATE_PAGE_SIZE = 5000
 
@@ -336,6 +340,29 @@ def validate_filter_tree(metadata_filter: Any, exclude_filter: Any, or_filters: 
                     raise ValueError(f"Empty operator document for key {key!r}.")
 
 
+def _multi_insert(
+    conn: sqlite3.Connection,
+    sql_prefix: str,
+    n_cols: int,
+    rows: Sequence[Tuple[Any, ...]],
+) -> None:
+    """Insert many rows with multi-row ``VALUES`` batches (<= 900 bind params/stmt).
+
+    Avoids CPython ``executemany`` per-row GIL release/acquire convoying under
+    concurrent readers while staying below SQLite's historical 999-parameter limit.
+    """
+    if not rows:
+        return
+    max_rows = max(1, 900 // n_cols)
+    one = "(" + ",".join("?" * n_cols) + ")"
+    total = len(rows)
+    for start in range(0, total, max_rows):
+        chunk = rows[start : start + max_rows]
+        ph = ",".join([one] * len(chunk))
+        flat = [v for r in chunk for v in r]
+        conn.execute(f"{sql_prefix} VALUES {ph}", flat)
+
+
 def _sqlite_ro_uri(path: str) -> str:
     """Build an RFC-compliant SQLite read-only file URI so reads never create deleted files."""
     abs_path = os.path.abspath(path).replace("\\", "/")
@@ -548,9 +575,10 @@ class MetadataStore:
                         decoded_page = [(r, decode(m)) for r, m in page]
                         idx_rows = _index_rows(decoded_page)
                         if idx_rows:
-                            connection.executemany(
-                                "INSERT INTO meta_index (key, kind, value, value_ci, num, row) "
-                                "VALUES (?, ?, ?, ?, ?, ?)",
+                            _multi_insert(
+                                connection,
+                                "INSERT INTO meta_index (key, kind, value, value_ci, num, row)",
+                                6,
                                 idx_rows,
                             )
                         last_row = page[-1][0]
@@ -770,6 +798,10 @@ class MetadataStore:
             for chunk in _chunks(reused, 512):
                 placeholders = ",".join("?" * len(chunk))
                 self.conn.execute(f"DELETE FROM free_rows WHERE row IN ({placeholders})", chunk)
+            # Every slot reuse overwrites an existing vectors.bin offset; bump
+            # layout_version inside this transaction so concurrent readers
+            # detect ABA/torn/stale-NFS reads deterministically.
+            self.bump_layout_version()
         bound = self.row_bound()
         fresh = list(range(bound, bound + count - len(reused)))
         if fresh:
@@ -809,31 +841,49 @@ class MetadataStore:
             end = min(start + batch_size, total)
             slice_rec = records[start:end]
             if pre_encoded_uids is not None:
-                enc_uids = pre_encoded_uids[start:end]
+                enc_uids = list(pre_encoded_uids[start:end])
                 entry_rows = [
                     (row, uid_enc, encode(meta))
                     for (row, _, meta), uid_enc in zip(slice_rec, enc_uids)
                 ]
             else:
-                entry_rows = [(row, encode(uid), encode(meta)) for row, uid, meta in slice_rec]
+                enc_uids = [encode(uid) for _, uid, _ in slice_rec]
+                entry_rows = [
+                    (row, uid_enc, encode(meta))
+                    for (row, _, meta), uid_enc in zip(slice_rec, enc_uids)
+                ]
+            c_start = 0
+            max_rows = 300
             try:
-                self.conn.executemany(
-                    "INSERT INTO entries (row, uid, meta) VALUES (?, ?, ?)",
-                    entry_rows,
-                )
+                for c_start in range(0, len(entry_rows), max_rows):
+                    chunk = entry_rows[c_start : c_start + max_rows]
+                    _multi_insert(self.conn, "INSERT INTO entries (row, uid, meta)", 3, chunk)
             except sqlite3.IntegrityError as error:
-                if pre_encoded_uids is not None:
-                    clashing = self.existing_uids(pre_encoded_uids, pre_encoded=True)
-                else:
-                    clashing = self.existing_uids([uid for _, uid, _ in records])
+                failing_uids = enc_uids[c_start : c_start + max_rows]
+                prior_uids = (
+                    set(pre_encoded_uids[: start + c_start])
+                    if pre_encoded_uids is not None
+                    else {encode(uid) for _, uid, _ in records[: start + c_start]}
+                )
+                seen = set(prior_uids)
+                dup = None
+                for u in failing_uids:
+                    if u in seen:
+                        dup = u
+                        break
+                    seen.add(u)
+                if dup is not None:
+                    raise ValueError(f"Unique ID already exists: {dup}") from error
+                clashing = self.existing_uids(failing_uids, pre_encoded=True) - prior_uids
                 raise ValueError(
                     f"Unique ID already exists: {sorted(clashing)[0] if clashing else error}"
                 ) from error
             index_rows = _index_rows([(row, meta) for row, _, meta in slice_rec])
             if index_rows:
-                self.conn.executemany(
-                    "INSERT INTO meta_index (key, kind, value, value_ci, num, row) "
-                    "VALUES (?, ?, ?, ?, ?, ?)",
+                _multi_insert(
+                    self.conn,
+                    "INSERT INTO meta_index (key, kind, value, value_ci, num, row)",
+                    6,
                     index_rows,
                 )
 
@@ -856,20 +906,26 @@ class MetadataStore:
     def replace_metadata(self, records: Sequence[Tuple[int, Dict[str, Any]]]) -> None:
         if not records:
             return
-        rows = [row for row, _ in records]
-        for chunk in _chunks(rows, 512):
-            placeholders = ",".join("?" * len(chunk))
-            self.conn.execute(f"DELETE FROM meta_index WHERE row IN ({placeholders})", chunk)
-        self.conn.executemany(
-            "UPDATE entries SET meta = ? WHERE row = ?", [(encode(meta), row) for row, meta in records]
-        )
-        index_rows = _index_rows(records)
-        if index_rows:
+        batch_size = 5000
+        total = len(records)
+        for start in range(0, total, batch_size):
+            slice_rec = records[start : min(start + batch_size, total)]
+            rows = [row for row, _ in slice_rec]
+            for chunk in _chunks(rows, 512):
+                placeholders = ",".join("?" * len(chunk))
+                self.conn.execute(f"DELETE FROM meta_index WHERE row IN ({placeholders})", chunk)
             self.conn.executemany(
-                "INSERT INTO meta_index (key, kind, value, value_ci, num, row) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
-                index_rows,
+                "UPDATE entries SET meta = ? WHERE row = ?",
+                [(encode(meta), row) for row, meta in slice_rec],
             )
+            index_rows = _index_rows(slice_rec)
+            if index_rows:
+                _multi_insert(
+                    self.conn,
+                    "INSERT INTO meta_index (key, kind, value, value_ci, num, row)",
+                    6,
+                    index_rows,
+                )
 
     @synchronized
     def move_rows(self, moves: Sequence[Tuple[int, int]]) -> None:
@@ -884,10 +940,13 @@ class MetadataStore:
         if not moves:
             return
         self.move_rows(moves)
-        self.conn.executemany(
-            f"INSERT OR IGNORE INTO free_rows (row, freed_at) VALUES (?, {_NOW_SQL})",
-            [(old,) for old, _ in moves],
-        )
+        olds = [old for old, _ in moves]
+        for chunk in _chunks(olds, 512):
+            ph = ",".join(f"(?, {_NOW_SQL})" for _ in chunk)
+            self.conn.execute(
+                f"INSERT OR IGNORE INTO free_rows (row, freed_at) VALUES {ph}",
+                chunk,
+            )
 
     @synchronized
     def next_compact_batch(self, live: int, batch_size: int) -> Tuple[np.ndarray, np.ndarray]:
@@ -935,7 +994,9 @@ class MetadataStore:
 
     @synchronized
     def bump_layout_version(self) -> None:
-        self.set_config("layout_version", self.layout_version() + 1)
+        row = self.conn.execute("SELECT value FROM config WHERE key = 'layout_version'").fetchone()
+        current = decode(row[0]) if row else 0
+        self.set_config("layout_version", current + 1)
 
     @synchronized
     def remove(self, uids: Sequence[Any], *, pre_encoded: bool = False) -> List[int]:
@@ -953,9 +1014,10 @@ class MetadataStore:
         for chunk in _chunks(rows, 512):
             placeholders = ",".join("?" * len(chunk))
             self.conn.execute(f"DELETE FROM meta_index WHERE row IN ({placeholders})", chunk)
-            self.conn.executemany(
-                f"INSERT OR IGNORE INTO free_rows (row, freed_at) VALUES (?, {_NOW_SQL})",
-                [(r,) for r in chunk],
+            ph_free = ",".join(f"(?, {_NOW_SQL})" for _ in chunk)
+            self.conn.execute(
+                f"INSERT OR IGNORE INTO free_rows (row, freed_at) VALUES {ph_free}",
+                chunk,
             )
         return rows
 
@@ -996,6 +1058,20 @@ class MetadataStore:
         return np.fromiter(map(itemgetter(0), rows), dtype=np.int64, count=len(rows))
 
     def free_rows_in_range(self, start: int, end: int) -> np.ndarray:
+        if end <= start:
+            return np.empty(0, dtype=np.int64)
+        if (end - start) <= _GROUP_CONCAT_MAX_ROWS:
+            try:
+                with self._checkout_read_conn() as c:
+                    csv = c.execute(
+                        "SELECT group_concat(row, ',') FROM free_rows WHERE row >= ? AND row < ?",
+                        (start, end),
+                    ).fetchone()[0]
+                if not csv:
+                    return np.empty(0, dtype=np.int64)
+                return np.fromstring(csv, dtype=np.int64, sep=",")
+            except sqlite3.DataError:
+                pass
         with self._checkout_read_conn() as c:
             rows = c.execute(
                 "SELECT row FROM free_rows WHERE row >= ? AND row < ?",
@@ -1023,8 +1099,41 @@ class MetadataStore:
         row_range: Optional[Tuple[int, int]] = None,
     ) -> np.ndarray:
         if row_range is not None:
+            if row_range[1] <= row_range[0]:
+                return np.empty(0, dtype=np.int64)
             sql = f"{sql} AND row >= ? AND row < ?"
             params = [*params, row_range[0], row_range[1]]
+
+        # Fast path: aggregate matching row IDs in C inside a single sqlite3_step()
+        # so multi-threaded readers avoid per-row GIL release/acquire convoying.
+        # Memory is strictly bounded via LIMIT inside the subquery or bounded row_range.
+        use_group_concat = (
+            (limit is not None and 0 <= limit <= _GROUP_CONCAT_MAX_ROWS)
+            or (
+                limit is None
+                and row_range is not None
+                and (row_range[1] - row_range[0]) <= _GROUP_CONCAT_MAX_ROWS
+            )
+        )
+        if use_group_concat:
+            if limit is not None:
+                agg_sql = f"SELECT COUNT(*), group_concat(row, ',') FROM ({sql} LIMIT ?)"
+                agg_params: Sequence[Any] = [*params, limit + 1]
+            else:
+                agg_sql = f"SELECT COUNT(*), group_concat(row, ',') FROM ({sql})"
+                agg_params = params
+            try:
+                with self._checkout_read_conn() as c:
+                    cnt, csv = c.execute(agg_sql, agg_params).fetchone()
+                if limit is not None and cnt > limit:
+                    raise _OversizedResult()
+                if not cnt or not csv:
+                    return np.empty(0, dtype=np.int64)
+                arr = np.fromstring(csv, dtype=np.int64, sep=",")
+                arr.sort()
+                return arr
+            except sqlite3.DataError:
+                pass  # fallback to streaming fetchmany if SQLITE_MAX_LENGTH is customized low
 
         with self._checkout_read_conn() as c:
             cur = c.execute(sql, params)
@@ -1465,19 +1574,21 @@ class MetadataStore:
             return FilterPlan(mode="all")
 
         try:
-            rs = self._evaluate_filters(
-                metadata_filter, exclude_filter, or_filters, limit=FILTER_RAM_ROWS
-            )
+            with self.read_snapshot():
+                rs = self._evaluate_filters(
+                    metadata_filter, exclude_filter, or_filters, limit=FILTER_RAM_ROWS
+                )
         except _OversizedResult:
             def chunk_mask(start: int, end: int) -> np.ndarray:
                 length = end - start
-                sub = self._evaluate_filters(
-                    metadata_filter,
-                    exclude_filter,
-                    or_filters,
-                    limit=None,
-                    row_range=(start, end),
-                )
+                with self.read_snapshot():
+                    sub = self._evaluate_filters(
+                        metadata_filter,
+                        exclude_filter,
+                        or_filters,
+                        limit=None,
+                        row_range=(start, end),
+                    )
                 if sub is None:
                     return np.ones(length, dtype=bool)
                 if sub.negated:
@@ -1512,12 +1623,13 @@ class MetadataStore:
         validate_filter_tree(metadata_filter, exclude_filter, or_filters)
         if not (_as_clauses(metadata_filter) or _as_clauses(or_filters) or _as_clauses(exclude_filter)):
             return None
-        rs = self._evaluate_filters(metadata_filter, exclude_filter, or_filters, limit=None)
-        if rs is None:
-            return None
-        if rs.negated:
-            return np.setdiff1d(self.all_rows(), rs.rows, assume_unique=True)
-        return rs.rows
+        with self.read_snapshot():
+            rs = self._evaluate_filters(metadata_filter, exclude_filter, or_filters, limit=None)
+            if rs is None:
+                return None
+            if rs.negated:
+                return np.setdiff1d(self.all_rows(), rs.rows, assume_unique=True)
+            return rs.rows
 
     # -- lifecycle ---------------------------------------------------------
 

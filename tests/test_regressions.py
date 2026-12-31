@@ -123,7 +123,7 @@ def test_updates_do_not_pile_up_gaps(db):
 
 def test_a_search_pairs_each_score_with_its_own_metadata(db):
     """Score and document must come from the same generation of an entry."""
-    db.store_embedding("hot", [1.0, 0.0])
+    db.store_embedding("hot", [1.0, 0.0], {"expected": 1.0})
     query = np.array([1.0, 0.0], dtype=np.float32)
 
     stop = threading.Event()

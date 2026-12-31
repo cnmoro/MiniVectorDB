@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import sqlite3
 import tempfile
 import threading
 import weakref
@@ -27,6 +28,7 @@ from ._metadata_store import (
     SLOT_REUSE_DELAY_SECONDS,
     FilterPlan,
     MetadataStore,
+    _as_clauses,
     decode as decode_json,
     encode,
     validate_filter_tree,
@@ -46,7 +48,7 @@ MOVE_BATCH = 1024
 ACTIVE_MASK_MAX_ROWS = 2_000_000
 
 #: How many times a search starts over when compaction or updates race under it.
-SEARCH_ATTEMPTS = 3
+SEARCH_ATTEMPTS = 5
 
 #: How many times ``get_vector`` retries if compaction or slot reuse races it.
 GET_VECTOR_ATTEMPTS = 5
@@ -150,6 +152,7 @@ class _SyncState:
     """Immutable view of database metadata state shared safely across reader threads."""
 
     version: Tuple[int, int]
+    layout_version: int
     row_bound: int
     active: Optional[np.ndarray]
     has_free_rows: bool
@@ -228,7 +231,9 @@ class VectorDatabase:
             os.makedirs(self.path, exist_ok=True)
             self._rwlock = _RWLock()
             self.lock = self._rwlock
+            self._write_lock = threading.RLock()
             self._sync_lock = threading.Lock()
+            self._closed = False
             self.slot_reuse_delay = slot_reuse_delay
             self.auto_compact = auto_compact
             self.scan_threads = (
@@ -288,6 +293,43 @@ class VectorDatabase:
         """Whether the database is treated as reachable from other machines."""
         return self.metadata_store.shared_storage
 
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise sqlite3.ProgrammingError("Cannot operate on a closed VectorDatabase.")
+
+    @contextmanager
+    def _writer_guard(self, *, may_init_store: bool = False, exclusive: bool = False) -> Iterator[None]:
+        """Serialize intra-process writers WITHOUT blocking concurrent WAL readers.
+
+        Steady-state local/WAL writes (once ``vector_store`` is open) acquire
+        ``_rwlock.read_lock()`` + ``_write_lock`` so readers and writers run
+        concurrently via SQLite WAL + positional I/O (same model as
+        multi-process access). ``close()``, ``compact()``, ``shared_storage``
+        (rollback-journal) writes, first-write initialization, and external
+        ``with db.lock:`` acquire ``_rwlock.write_lock()``.
+        Lock order is strictly ``_rwlock`` -> ``_write_lock``.
+        """
+        while True:
+            need_excl = (
+                exclusive
+                or self.metadata_store.shared_storage
+                or (may_init_store and (self.vector_store is None or self.dimension is None))
+            )
+            if need_excl:
+                with self._rwlock.write_lock(), self._write_lock:
+                    self._ensure_open()
+                    yield
+                return
+            with self._rwlock.read_lock(), self._write_lock:
+                self._ensure_open()
+                if may_init_store and (self.vector_store is None or self.dimension is None):
+                    # A racing first-write init rolled back while we waited;
+                    # release read_lock and retry cleanly with write_lock.
+                    pass
+                else:
+                    yield
+                    return
+
     def _open_vector_store(self) -> None:
         self.dtype = self.metadata_store.get_config("dtype") or self.dtype
         store = VectorStore(
@@ -319,9 +361,16 @@ class VectorDatabase:
                 return state
 
             # 1. Read consistent SQLite metadata snapshot FIRST.
+            #    Capture version() BEFORE the first SELECT in read_snapshot() so
+            #    state.version can never be newer than the snapshot contents.
             with self.metadata_store.read_snapshot():
                 version = self.metadata_store.version()
-                dim_cfg = self.metadata_store.get_config("dimension") if (self.dimension is None or self.vector_store is None) else None
+                layout_version = self.metadata_store.layout_version()
+                dim_cfg = (
+                    self.metadata_store.get_config("dimension")
+                    if (self.dimension is None or self.vector_store is None)
+                    else None
+                )
                 row_bound = self.metadata_store.row_bound()
                 if row_bound <= ACTIVE_MASK_MAX_ROWS:
                     free_rows = self.metadata_store.free_rows()
@@ -352,6 +401,7 @@ class VectorDatabase:
             self._has_free_rows = has_free
             new_state = _SyncState(
                 version=version,
+                layout_version=layout_version,
                 row_bound=row_bound,
                 active=active,
                 has_free_rows=has_free,
@@ -380,7 +430,7 @@ class VectorDatabase:
         if not unique_ids:
             return
 
-        with self._rwlock.write_lock():
+        with self._writer_guard(may_init_store=True):
             prev_dim, prev_vs = self.dimension, self.vector_store
             try:
                 with self.metadata_store.transaction():
@@ -410,7 +460,7 @@ class VectorDatabase:
         if not unique_ids:
             return
 
-        with self._rwlock.write_lock():
+        with self._writer_guard(may_init_store=True):
             prev_dim, prev_vs = self.dimension, self.vector_store
             try:
                 with self.metadata_store.transaction():
@@ -484,7 +534,7 @@ class VectorDatabase:
         if len(set(encoded_uids)) != len(unique_ids):
             raise ValueError("Duplicate unique IDs in the same batch.")
 
-        with self._rwlock.write_lock():
+        with self._writer_guard(may_init_store=(vectors is not None)):
             prev_dim, prev_vs = self.dimension, self.vector_store
             try:
                 with self.metadata_store.transaction():
@@ -552,9 +602,13 @@ class VectorDatabase:
         for start in range(0, vectors.shape[0], step):
             if not np.isfinite(vectors[start : start + step]).all():
                 raise ValueError("Embeddings cannot contain NaN or infinite values.")
-        expected = self.dimension
+        # Read only committed dimension (from _state or SQLite config under read_lock)
+        # so an uncommitted failing first write cannot leak its provisional dimension.
+        state = self._state
+        expected = state.dimension if state is not None else None
         if expected is None:
             with self._rwlock.read_lock():
+                self._ensure_open()
                 expected = self.metadata_store.get_config("dimension")
         if expected is not None and vectors.shape[1] != expected:
             raise ValueError(f"Expected {expected}-dimensional embeddings, got {vectors.shape[1]}.")
@@ -599,16 +653,15 @@ class VectorDatabase:
         if not unique_ids:
             return
         encoded_uids = [encode(unique_id) for unique_id in unique_ids]
-        with self._rwlock.write_lock(), self.metadata_store.transaction():
-            existing = self.metadata_store.existing_uids(encoded_uids, pre_encoded=True)
-            missing = [
-                unique_id for unique_id, enc in zip(unique_ids, encoded_uids) if enc not in existing
-            ]
-            if missing:
-                raise ValueError(f"Unique ID does not exist: {missing[0]!r}")
-            rows = self.metadata_store.remove(encoded_uids, pre_encoded=True)
-
-        with self._rwlock.write_lock():
+        with self._writer_guard(may_init_store=False):
+            with self.metadata_store.transaction():
+                existing = self.metadata_store.existing_uids(encoded_uids, pre_encoded=True)
+                missing = [
+                    unique_id for unique_id, enc in zip(unique_ids, encoded_uids) if enc not in existing
+                ]
+                if missing:
+                    raise ValueError(f"Unique ID does not exist: {missing[0]!r}")
+                rows = self.metadata_store.remove(encoded_uids, pre_encoded=True)
             self._sync()
         if rows:
             self._compact_if_needed()
@@ -617,6 +670,7 @@ class VectorDatabase:
 
     def holes(self) -> int:
         with self._rwlock.read_lock():
+            self._ensure_open()
             state = self._sync()
             return max(0, state.row_bound - self.metadata_store.count())
 
@@ -624,7 +678,9 @@ class VectorDatabase:
         if self.auto_compact <= 0:
             return
         with self._rwlock.read_lock():
-            bound = self._row_bound
+            self._ensure_open()
+            state = self._sync()
+            bound = state.row_bound
             live = self.metadata_store.count()
         if bound and (bound - live) >= self.auto_compact * bound:
             self.compact()
@@ -632,22 +688,22 @@ class VectorDatabase:
     def compact(self) -> int:
         """Close gaps left by deletions/updates and shrink ``vectors.bin`` in O(1) RAM."""
         moved = 0
-        with self._rwlock.write_lock(), self.metadata_store.transaction():
-            if self.vector_store is None:
-                dim = self.metadata_store.get_config("dimension")
-                if dim is None:
-                    return 0
-                self.dimension = int(dim)
-                self._open_vector_store()
-            elif self.metadata_store.shared_storage:
-                self.vector_store.reopen()
-            live = self.metadata_store.count()
-            bound = self.metadata_store.row_bound()
-            if bound > live:
-                moved = self._plan_and_move_streaming(live)
+        with self._writer_guard(may_init_store=True, exclusive=True):
+            with self.metadata_store.transaction():
+                if self.vector_store is None:
+                    dim = self.metadata_store.get_config("dimension")
+                    if dim is None:
+                        return 0
+                    self.dimension = int(dim)
+                    self._open_vector_store()
+                elif self.metadata_store.shared_storage:
+                    self.vector_store.reopen()
+                live = self.metadata_store.count()
+                bound = self.metadata_store.row_bound()
+                if bound > live:
+                    moved = self._plan_and_move_streaming(live)
 
-        self._truncate_to(live)
-        with self._rwlock.write_lock():
+            self._truncate_to(live)
             self._sync()
         return moved
 
@@ -667,7 +723,7 @@ class VectorDatabase:
         return moved
 
     def _truncate_to(self, live: int) -> None:
-        with self._rwlock.write_lock(), self.metadata_store.transaction():
+        with self._writer_guard(may_init_store=False, exclusive=True), self.metadata_store.transaction():
             if self.vector_store is not None and self.metadata_store.row_bound() == live:
                 self.vector_store.truncate(live)
 
@@ -676,33 +732,35 @@ class VectorDatabase:
     def get_vector(self, unique_id: Any) -> np.ndarray:
         """Return the stored vector for an id, as a unit vector."""
         with self._rwlock.read_lock():
+            self._ensure_open()
             for _ in range(GET_VECTOR_ATTEMPTS):
                 state = self._sync()
-                v_before = self.metadata_store.version()
-                if v_before != state.version:
-                    state = self._sync(force=True)
-                    v_before = state.version
-                layout = self.metadata_store.layout_version()
+                v_before = state.version
                 row = self.metadata_store.row_for(unique_id)
                 if row is None:
                     raise ValueError("Unique ID does not exist.")
                 vs = state.vector_store
-                if vs is None:
-                    self._sync(force=True)
-                    continue
-                if self.metadata_store.shared_storage and (
-                    row >= state.row_bound or self.metadata_store.version() != state.version
-                ):
-                    # Peer wrote (possibly into a reused slot < row_bound): reopen NFS cache first!
+                if vs is None or row >= state.row_bound:
                     self._sync(force=True)
                     continue
                 raw = vs.read(np.array([row], dtype=np.int64))
                 vector = (raw if self.dtype == "float32" else normalize(raw, copy=False))[0]
-                if self.metadata_store.layout_version() != layout:
-                    continue
                 if self.metadata_store.version() == v_before:
                     return vector
-                if not self.metadata_store.shared_storage and self.metadata_store.row_for(unique_id) == row:
+                # Slow path: a write committed concurrently. Check layout_version
+                # and row_for inside ONE read_snapshot() so a slot reuse or
+                # compaction cannot commit between them. Because both compact()
+                # and allocate_rows() (on any slot reuse) bump layout_version,
+                # unchanged layout_version + row < state.row_bound + unchanged row
+                # mapping guarantees this slot's bytes on disk (including NFS) are
+                # untouched since state was synced/reopened.
+                with self.metadata_store.read_snapshot():
+                    layout_same = self.metadata_store.layout_version() == state.layout_version
+                    row_same = layout_same and self.metadata_store.row_for(unique_id) == row
+                if not layout_same:
+                    self._sync(force=True)
+                    continue
+                if row_same:
                     return vector
             raise RuntimeError(
                 f"Vector for {unique_id!r} moved concurrently during {GET_VECTOR_ATTEMPTS} read attempts."
@@ -710,6 +768,7 @@ class VectorDatabase:
 
     def get_metadata(self, unique_id: Any) -> Dict[str, Any]:
         with self._rwlock.read_lock():
+            self._ensure_open()
             metadata = self.metadata_store.metadata_for(unique_id)
             if metadata is None:
                 raise ValueError("Unique ID does not exist.")
@@ -721,6 +780,7 @@ class VectorDatabase:
         page_size = 1000
         while True:
             with self._rwlock.read_lock():
+                self._ensure_open()
                 with self.metadata_store._checkout_read_conn() as c:
                     page = c.execute(
                         "SELECT uid, meta FROM entries WHERE uid > ? ORDER BY uid LIMIT ?",
@@ -734,10 +794,12 @@ class VectorDatabase:
 
     def __len__(self) -> int:
         with self._rwlock.read_lock():
+            self._ensure_open()
             return self.metadata_store.count()
 
     def __contains__(self, unique_id: Any) -> bool:
         with self._rwlock.read_lock():
+            self._ensure_open()
             return self.metadata_store.contains(unique_id)
 
     # -- searching ---------------------------------------------------------
@@ -771,20 +833,17 @@ class VectorDatabase:
         query_arr = self._check_query(embedding)
 
         with self._rwlock.read_lock():
+            self._ensure_open()
             for _ in range(SEARCH_ATTEMPTS):
-                v_start = self.metadata_store.version()
-                layout = self.metadata_store.layout_version()
-                found = self._search_once(query_arr, metadata_filter, exclude_filter, or_filters, k)
+                state = self._sync()
+                found = self._search_once(state, query_arr, metadata_filter, exclude_filter, or_filters, k)
                 if found is None:
                     # Retry if compaction or concurrent relocation happened during the pass.
-                    if (
-                        self.metadata_store.layout_version() != layout
-                        or self.metadata_store.version() != v_start
-                    ):
+                    if self.metadata_store.version() != state.version:
                         continue
                     return empty
-                rows, scores, entries, settled, complete = found
-                if complete and settled.all() and self.metadata_store.layout_version() == layout:
+                rows, scores, entries, settled, complete, layout_ok = found
+                if complete and settled.all() and layout_ok:
                     break
             else:
                 found = self._settled(found)
@@ -819,11 +878,12 @@ class VectorDatabase:
         candidate_rows: Optional[np.ndarray] = None
         chunk_mask_fn: Optional[Callable[[int, int], Optional[np.ndarray]]] = None
 
-        # For plan.mode == "include", plan.rows come from meta_index (which never
-        # contains deleted rows; concurrent deletes are filtered by fetch()), so
-        # we MUST NOT attach _free_chunk_mask or bypass _search_gather() on >2M DBs!
+        # For plan.mode == "include", plan.rows come from live meta_index entries
+        # (never deleted rows; concurrent deletes are filtered by fetch()), so
+        # return active=None as well as no _free_chunk_mask: otherwise a stale
+        # state.active from before a concurrent slot reuse could drop a live row!
         if plan.mode == "include":
-            return active, plan.rows, None
+            return None, plan.rows, None
 
         if active is None and state.has_free_rows:
             ms = self.metadata_store
@@ -878,9 +938,8 @@ class VectorDatabase:
 
         return active, candidate_rows, chunk_mask_fn
 
-    def _search_once(self, query_arr, metadata_filter, exclude_filter, or_filters, k):
+    def _search_once(self, state: _SyncState, query_arr, metadata_filter, exclude_filter, or_filters, k):
         """One pass: choose candidate rows, then score them from a fresh read."""
-        state = self._sync()
         vs = state.vector_store
         if vs is None:
             return None
@@ -889,14 +948,17 @@ class VectorDatabase:
                 f"Expected {state.dimension}-dimensional query embedding, got {query_arr.shape[0]}."
             )
 
-        v_plan = self.metadata_store.version()
+        v_plan = state.version
+        layout_start = state.layout_version
         plan = self.metadata_store.plan_filter(metadata_filter, exclude_filter, or_filters)
         if plan.mode == "empty":
             return None
 
         # If concurrent inserts/updates relocated matching rows past state.row_bound
         # between _sync() and plan_filter(), refresh state before scanning so we
-        # don't drop live rows or return a spurious empty result.
+        # don't drop live rows or return a spurious empty result. Keep v_plan and
+        # layout_start anchored to the pre-plan_filter snapshot so any concurrent
+        # compaction or metadata mutation is still detected below.
         if plan.mode == "include" and plan.rows is not None and plan.rows.size:
             if int(plan.rows.max()) >= state.row_bound:
                 state = self._sync(force=True)
@@ -906,10 +968,11 @@ class VectorDatabase:
 
         query = normalize(query_arr, copy=True)[0]
         active, candidate_rows, chunk_mask_fn = self._build_chunk_mask(state, plan)
+        scan_row_bound = state.row_bound
         scanned_rows, _ = vs.search(
             query,
             k=k,
-            n_rows=state.row_bound,
+            n_rows=scan_row_bound,
             active=active,
             candidate_rows=candidate_rows,
             chunk_mask_fn=chunk_mask_fn,
@@ -917,13 +980,15 @@ class VectorDatabase:
         if scanned_rows.size == 0:
             return None
 
-        v_before = self.metadata_store.version()
-        if self.metadata_store.shared_storage and v_before != state.version:
-            # Peer committed since _sync() (possibly reusing a slot < row_bound):
-            # revalidate NFS handle before reading vectors.
-            state = self._sync(force=True)
-            vs = state.vector_store
-            v_before = state.version
+        if self.metadata_store.shared_storage:
+            v_mid = self.metadata_store.version()
+            if v_mid != state.version:
+                # Peer committed since _sync() (possibly reusing a slot < row_bound):
+                # revalidate NFS handle before reading vectors.
+                state = self._sync(force=True)
+                vs = state.vector_store
+                if vs is None:
+                    return None
 
         entries = self.metadata_store.fetch(scanned_rows.tolist())
         rows = np.array([row for row in scanned_rows.tolist() if row in entries], dtype=np.int64)
@@ -935,36 +1000,53 @@ class VectorDatabase:
         scores = (raw if self.dtype == "float32" else normalize(raw, copy=False)) @ query
 
         v_after = self.metadata_store.version()
-        if v_after == v_before:
-            settled = np.ones(rows.size, dtype=bool)
-        else:
+        if v_after == v_plan:
+            # Zero writes or compactions occurred from _sync() through vs.read().
+            return rows, scores, entries, np.ones(rows.size, dtype=bool), complete, True
+
+        # Slow path: a write committed during the search — verify layout, row
+        # identity, dynamic chunk bound consistency, and (whenever ANY filter was
+        # requested, even if plan.mode == "all") per-row filter membership in
+        # O(k log N) under a single read_snapshot().
+        has_filter = bool(
+            _as_clauses(metadata_filter)
+            or _as_clauses(exclude_filter)
+            or _as_clauses(or_filters)
+        )
+        with self.metadata_store.read_snapshot():
+            layout_ok = self.metadata_store.layout_version() == layout_start
+            if self.metadata_store.shared_storage and int(rows.max()) >= state.row_bound:
+                layout_ok = False
+            if chunk_mask_fn is not None and self.metadata_store.row_bound() > scan_row_bound:
+                # A live SQLite chunk_mask_fn may have masked out a row's old slot
+                # after it was relocated past scan_row_bound; force a retry.
+                complete = False
             after = self.metadata_store.fetch(rows.tolist())
             settled = np.array([after.get(row) == entries[row] for row in rows.tolist()], dtype=bool)
 
-        # If a filter applied and any write committed since before plan_filter(),
-        # re-verify each returned row strictly in O(k log N) / O(1) RAM via
-        # row_range=(r, r+1) windows (never spanning min(rows)..max(rows)!).
-        if plan.mode != "all" and v_after != v_plan:
-            row_list = rows.tolist()
-            still_ok = np.ones(len(row_list), dtype=bool)
-            for idx, r in enumerate(row_list):
-                sub = self.metadata_store._evaluate_filters(
-                    metadata_filter, exclude_filter, or_filters, limit=None, row_range=(r, r + 1)
-                )
-                if sub is not None:
-                    matched = r in sub.rows.tolist()
-                    still_ok[idx] = (not matched) if sub.negated else matched
-            settled = settled & still_ok
+            if has_filter:
+                row_list = rows.tolist()
+                still_ok = np.ones(len(row_list), dtype=bool)
+                for idx, r in enumerate(row_list):
+                    if not settled[idx]:
+                        continue
+                    sub = self.metadata_store._evaluate_filters(
+                        metadata_filter, exclude_filter, or_filters, limit=None, row_range=(r, r + 1)
+                    )
+                    if sub is not None:
+                        matched = r in sub.rows.tolist()
+                        still_ok[idx] = (not matched) if sub.negated else matched
+                settled = settled & still_ok
 
-        return rows, scores, entries, settled, complete
+        return rows, scores, entries, settled, complete, layout_ok
 
     def _settled(self, found):
         if found is None:
             return None
-        rows, scores, entries, settled, complete = found
-        if not settled.any():
+        rows, scores, entries, settled, complete, layout_ok = found
+        if not layout_ok or not settled.any():
             return None
-        return rows[settled], scores[settled], entries, settled[settled], complete
+        return rows[settled], scores[settled], entries, settled[settled], complete, layout_ok
 
     def hybrid_rerank_results(
         self,
@@ -983,12 +1065,15 @@ class VectorDatabase:
     # -- lifecycle ---------------------------------------------------------
 
     def flush(self) -> None:
-        with self._rwlock.write_lock():
+        with self._writer_guard(may_init_store=False):
             if self.vector_store is not None:
                 self.vector_store.sync()
 
     def close(self) -> None:
-        with self._rwlock.write_lock():
+        with self._rwlock.write_lock(), self._write_lock:
+            if self._closed:
+                return
+            self._closed = True
             if self.vector_store is not None:
                 self.vector_store.close()
                 self.vector_store = None

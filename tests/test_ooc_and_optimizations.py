@@ -458,7 +458,8 @@ def test_get_vector_detects_slot_reuse_and_exhausted_retries(tmp_path):
 
         # Exhausted retries must raise instead of returning a wrong vector
         c = {"n": 0}
-        db.metadata_store.layout_version = lambda: (c.__setitem__("n", c["n"] + 1) or c["n"])
+        db.metadata_store.version = lambda: (c.__setitem__("n", c["n"] + 1) or (1, c["n"]))
+        db.metadata_store.layout_version = lambda: c["n"]
         with pytest.raises(RuntimeError, match="moved concurrently"):
             db.get_vector("a")
 
@@ -1097,3 +1098,465 @@ def test_python39_type_hints_and_savepoint_rollback(tmp_path):
         assert ms.get_config("inner") is None
     finally:
         ms.close()
+
+
+# -- 8. Concurrency optimizations & Round 3 adversarial regressions --------
+
+
+def test_post_fork_active_scans_never_underflows(tmp_path):
+    """Post-fork reset in _search_full must run before _active_scans += 1 (no ZeroDivisionError)."""
+    with VectorDatabase(str(tmp_path / "fork_scans"), dimension=8) as db:
+        vecs = random_vectors(100, dimension=8, seed=11)
+        db.store_embeddings_batch([f"id{i}" for i in range(100)], vecs)
+        # Simulate inherited _pid mismatch after os.fork()
+        db.metadata_store._pid = os.getpid() + 99999
+        db.vector_store._pid = os.getpid() + 99999
+
+        ids1, _, _ = db.find_most_similar(vecs[0], k=3)
+        assert ids1[0] == "id0"
+        assert db.vector_store._active_scans == 0
+
+        ids2, _, _ = db.find_most_similar(vecs[1], k=3)
+        assert ids2[0] == "id1"
+        assert db.vector_store._active_scans == 0
+
+
+def test_blas_single_thread_no_cross_thread_pinning_and_fork_reset(monkeypatch):
+    """Overlapping threads with real threadpoolctl.OpenBLASController restore true baseline & clear owner."""
+    import threadpoolctl
+
+    state = {"threads": 8}
+
+    class SimOpenBLAS(threadpoolctl.OpenBLASController):
+        def __init__(self):
+            self.threading_layer = "pthreads"
+
+        def get_num_threads(self):
+            return state["threads"]
+
+        def _real_set_num_threads(self, num_threads):
+            state["threads"] = num_threads
+
+    lib = SimOpenBLAS()
+    threadpoolctl.OpenBLASController.clear_controlling_thread(force=True)
+
+    class FakeCtrl:
+        lib_controllers = [lib]
+
+    monkeypatch.setattr(_vector_store, "_BLAS_CTRL", FakeCtrl())
+    monkeypatch.setattr(_vector_store, "_BLAS_PID", os.getpid())
+    monkeypatch.setattr(_vector_store, "_BLAS_ACTIVE_COUNT", 0)
+    monkeypatch.setattr(_vector_store, "_BLAS_SAVED_ORIG", [])
+
+    ev_a_in = threading.Event()
+    ev_b_in = threading.Event()
+    ev_a_out = threading.Event()
+    observed = {}
+
+    def worker_a():
+        with _vector_store._blas_single_thread():
+            observed["a_in"] = state["threads"]
+            ev_a_in.set()
+            ev_b_in.wait(timeout=5)
+        observed["a_out"] = state["threads"]
+        ev_a_out.set()
+
+    def worker_b():
+        ev_a_in.wait(timeout=5)
+        with _vector_store._blas_single_thread():
+            observed["b_in"] = state["threads"]
+            ev_b_in.set()
+            ev_a_out.wait(timeout=5)
+            observed["b_after_a_out"] = state["threads"]
+        observed["b_out"] = state["threads"]
+
+    ta = threading.Thread(target=worker_a)
+    tb = threading.Thread(target=worker_b)
+    ta.start()
+    tb.start()
+    ta.join()
+    tb.join()
+
+    # OpenBLAS must stay at 1 while EITHER thread is active, then restore 8 and clear controlling_thread!
+    assert observed == {"a_in": 1, "b_in": 1, "a_out": 1, "b_after_a_out": 1, "b_out": 8}, observed
+    assert state["threads"] == 8
+    assert threadpoolctl.OpenBLASController._SHARED_STATE.controlling_thread is None
+
+    # Fork reset clears cached controller & refcount cleanly.
+    _vector_store._reset_blas_after_fork()
+    assert _vector_store._BLAS_CTRL is None
+    assert _vector_store._BLAS_ACTIVE_COUNT == 0
+
+
+def test_filter_reverify_runs_when_plan_mode_is_all(tmp_path):
+    """Concurrent metadata update must not violate exclude_filter / $ne / or_filters when plan.mode=='all'."""
+    with VectorDatabase(str(tmp_path / "filt_all"), dimension=4) as db:
+        db.store_embeddings_batch(
+            ["doc1", "doc2"],
+            [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]],
+            [{"tag": "ok"}, {"tag": "ok"}],
+        )
+
+        for label, kwargs in [
+            ("exclude", {"exclude_filter": {"tag": "banned"}}),
+            ("ne", {"metadata_filter": {"tag": {"$ne": "banned"}}}),
+            ("or", {"or_filters": [{"tag": {"$ne": "banned"}}, {"tag": "special"}]}),
+        ]:
+            # Reset doc1 to ok
+            db.update_embedding("doc1", metadata={"tag": "ok"})
+            orig_plan = db.metadata_store.plan_filter
+            triggered = {"done": False}
+
+            def racy_plan(*args, **kw):
+                plan = orig_plan(*args, **kw)
+                if not triggered["done"]:
+                    assert plan.mode == "all", f"{label}: expected plan.mode=='all', got {plan.mode}"
+                    triggered["done"] = True
+                    db.update_embedding("doc1", metadata={"tag": "banned"})
+                return plan
+
+            db.metadata_store.plan_filter = racy_plan
+            try:
+                ids, _, metas = db.find_most_similar([1.0, 0.0, 0.0, 0.0], k=2, **kwargs)
+            finally:
+                db.metadata_store.plan_filter = orig_plan
+            assert "doc1" not in ids, f"{label} returned banned doc1: {ids} {metas}"
+            assert ids == ["doc2"]
+
+
+def test_slot_reuse_bumps_layout_version_preventing_aba_vector_corruption(tmp_path):
+    """allocate_rows() bumps layout_version on slot reuse so ABA/torn reads are always rejected."""
+    with VectorDatabase(str(tmp_path / "aba"), dimension=2, auto_compact=0, slot_reuse_delay=0) as db:
+        db.store_embedding("A", [1.0, 0.0], {"k": 1})
+        lv0 = db.metadata_store.layout_version()
+        db.delete_embedding("A")
+        db.store_embedding("B", [0.0, 1.0], {"k": 2})
+        lv1 = db.metadata_store.layout_version()
+        assert lv1 > lv0
+
+        # Deterministic ABA race during get_vector("A"):
+        db.delete_embedding("B")
+        db.store_embedding("A", [1.0, 0.0], {"k": 1})
+        orig_read = db.vector_store.read
+        raced = {"done": False}
+
+        def racy_read(rows):
+            if not raced["done"]:
+                raced["done"] = True
+                # Slot 0 freed -> overwritten with B=[0,1] -> read returns B -> A reinserted at slot 0!
+                db.delete_embedding("A")
+                db.store_embedding("B", [0.0, 1.0], {"k": 2})
+                wrong = orig_read(rows)
+                db.delete_embedding("B")
+                db.store_embedding("A", [1.0, 0.0], {"k": 1})
+                return wrong
+            return orig_read(rows)
+
+        db.vector_store.read = racy_read
+        try:
+            got = db.get_vector("A")
+        finally:
+            db.vector_store.read = orig_read
+        assert np.allclose(got, [1.0, 0.0], atol=1e-6), f"ABA corruption returned {got}"
+
+
+def test_shared_storage_concurrent_reads_and_writes_no_spurious_runtime_error(tmp_path):
+    """shared_storage=True: concurrent intra-process writes must never cause spurious get_vector errors."""
+    with VectorDatabase(str(tmp_path / "nfs_mt"), dimension=4, shared_storage=True) as db:
+        db.store_embedding("target", [1.0, 0.0, 0.0, 0.0], {"role": "target"})
+        stop = threading.Event()
+        errors = []
+
+        def reader():
+            try:
+                while not stop.is_set():
+                    v = db.get_vector("target")
+                    assert np.allclose(v, [1.0, 0.0, 0.0, 0.0], atol=1e-6)
+                    ids, _, _ = db.find_most_similar([1.0, 0.0, 0.0, 0.0], k=1)
+                    assert ids == ["target"]
+            except Exception as exc:
+                errors.append(exc)
+
+        def writer():
+            try:
+                for i in range(40):
+                    db.store_embedding(f"other_{i}", [0.0, 1.0, 0.0, 0.0], {"i": i})
+            except Exception as exc:
+                errors.append(exc)
+            finally:
+                stop.set()
+
+        rt = [threading.Thread(target=reader) for _ in range(3)]
+        wt = threading.Thread(target=writer)
+        for t in rt:
+            t.start()
+        wt.start()
+        wt.join()
+        for t in rt:
+            t.join()
+        assert not errors, errors
+
+
+def test_relocated_live_row_not_dropped_under_include_or_chunked_plan(tmp_path, monkeypatch):
+    """Relocating a live row into a previously free slot or past row_bound must not drop it."""
+    # Variant 5a: plan.mode == "include", row relocated into previously-free slot < state.row_bound.
+    with VectorDatabase(str(tmp_path / "reloc_inc"), dimension=2, auto_compact=0, slot_reuse_delay=0) as db:
+        db.store_embeddings_batch(
+            ["d0", "d1", "d2"],
+            [[0.0, 1.0], [1.0, 0.0], [0.5, 0.5]],
+            [{"tag": "x"}, {"tag": "match"}, {"tag": "match"}],
+        )
+        db.delete_embedding("d0")  # slot 0 is now free -> state.active[0] == False
+        db._sync()
+
+        orig_plan = db.metadata_store.plan_filter
+        raced = {"done": False}
+
+        def racy_plan(*args, **kw):
+            if not raced["done"]:
+                raced["done"] = True
+                # Relocate d1 into slot 0 (which was False in stale state.active!)
+                db.update_embedding("d1", [1.0, 0.0], {"tag": "match"})
+            return orig_plan(*args, **kw)
+
+        db.metadata_store.plan_filter = racy_plan
+        try:
+            ids, _, _ = db.find_most_similar([1.0, 0.0], metadata_filter={"tag": "match"}, k=1)
+        finally:
+            db.metadata_store.plan_filter = orig_plan
+        assert ids == ["d1"]
+
+    # Variant 5b: plan.mode == "chunked", row relocated from < row_bound to >= row_bound.
+    monkeypatch.setattr(_metadata_store, "FILTER_RAM_ROWS", 2)
+    with VectorDatabase(str(tmp_path / "reloc_chunk"), dimension=2, auto_compact=0, slot_reuse_delay=300) as db:
+        db.store_embeddings_batch(
+            ["c0", "c1", "c2", "c3"],
+            [[1.0, 0.0], [0.0, 1.0], [0.0, 1.0], [0.0, 1.0]],
+            [{"g": "m"}, {"g": "m"}, {"g": "m"}, {"g": "m"}],
+        )
+        db._sync()
+        orig_search = db.vector_store.search
+        raced = {"done": False}
+
+        def racy_search(*args, **kw):
+            if not raced["done"]:
+                raced["done"] = True
+                # Relocate c0 past state.row_bound before chunk_mask runs
+                db.update_embedding("c0", [1.0, 0.0], {"g": "m"})
+            return orig_search(*args, **kw)
+
+        db.vector_store.search = racy_search
+        try:
+            ids, _, _ = db.find_most_similar([1.0, 0.0], metadata_filter={"g": "m"}, k=1)
+        finally:
+            db.vector_store.search = orig_search
+        assert ids == ["c0"]
+
+
+def test_multithreaded_heavy_writers_do_not_starve_readers(tmp_path):
+    """WAL lock-free intra-process reads must keep making progress alongside 4 tight-loop writers."""
+    with VectorDatabase(str(tmp_path / "no_starve"), dimension=16, auto_compact=0) as db:
+        vecs = random_vectors(2000, dimension=16, seed=7)
+        db.store_embeddings_batch([f"base_{i}" for i in range(2000)], vecs, [{"g": i % 10} for i in range(2000)])
+        stop = threading.Event()
+        read_counts = [0] * 4
+        write_counts = [0] * 4
+        errors = []
+        q = vecs[0]
+
+        def reader(idx):
+            try:
+                while not stop.is_set():
+                    ids, scores, metas = db.find_most_similar(q, metadata_filter={"g": 0}, k=5)
+                    assert len(ids) == len(scores) == len(metas)
+                    assert all(m.get("g") == 0 for m in metas)
+                    read_counts[idx] += 1
+            except Exception as exc:
+                errors.append(exc)
+
+        def writer(idx):
+            rng = np.random.default_rng(100 + idx)
+            batch_vecs = rng.standard_normal((25, 16)).astype(np.float32)
+            step = 0
+            try:
+                while not stop.is_set():
+                    uids = [f"w_{idx}_{step}_{j}" for j in range(25)]
+                    metas = [{"g": j % 10} for j in range(25)]
+                    db.store_embeddings_batch(uids, batch_vecs, metas)
+                    step += 1
+                    write_counts[idx] = step
+            except Exception as exc:
+                errors.append(exc)
+
+        threads = [threading.Thread(target=reader, args=(i,)) for i in range(4)] + [
+            threading.Thread(target=writer, args=(i,)) for i in range(4)
+        ]
+        for t in threads:
+            t.start()
+        time.sleep(0.8)
+        stop.set()
+        for t in threads:
+            t.join()
+
+        assert not errors, errors
+        assert all(c > 0 for c in read_counts), f"Reader starved: {read_counts}"
+        assert sum(read_counts) >= 20, f"Low reader progress under writes: {read_counts}"
+        assert sum(write_counts) >= 4, f"Low writer progress: {write_counts}"
+
+
+def test_multi_insert_integrity_error_reports_true_clash_and_group_concat_edges(tmp_path):
+    """add() reports the true clashing UID across multi-row chunks; group_concat handles edge cases."""
+    ms = MetadataStore(str(tmp_path / "mi.sqlite3"))
+    try:
+        with ms.transaction():
+            ms.add([(0, "existing_uid", {"k": 1})])
+
+        # Insert 350 rows where row 340 clashes with "existing_uid" (2nd _multi_insert chunk).
+        recs = [(i + 1, f"new_{i:04d}", {"k": i}) for i in range(340)]
+        recs.append((341, "existing_uid", {"k": 340}))
+        with pytest.raises(ValueError, match='existing_uid'):
+            with ms.transaction():
+                ms.add(recs)
+
+        # Verify rollback left only the original row.
+        assert ms.count() == 1
+
+        # Verify chunked replace_metadata across > 5000 rows (smoke with 6000 rows).
+        big_recs = [(i + 1, f"b_{i}", {"v": i}) for i in range(6000)]
+        with ms.transaction():
+            ms.add(big_recs)
+        with ms.transaction():
+            ms.replace_metadata([(i + 1, {"v": i + 10000}) for i in range(6000)])
+        assert ms.metadata_for("b_5999") == {"v": 15999}
+
+        # Verify _query_bounded group_concat edge cases: limit=0, inverted row_range, empty free_rows_in_range.
+        assert ms.free_rows_in_range(10, 5).size == 0
+        assert ms._query_bounded("SELECT DISTINCT row FROM meta_index WHERE key = ?", ("v",), limit=None, row_range=(10, 5)).size == 0
+        with pytest.raises(_metadata_store._OversizedResult):
+            ms._query_bounded("SELECT DISTINCT row FROM meta_index WHERE key = ?", ("v",), limit=0)
+    finally:
+        ms.close()
+
+
+def test_uncommitted_first_write_dimension_not_leaked_in_check_vectors(tmp_path):
+    """_check_vectors must read only committed dimension, never an uncommitted failing first write."""
+    with VectorDatabase(str(tmp_path / "dim_leak")) as db:
+        orig_add = db.metadata_store.add
+        entered = threading.Event()
+        proceed = threading.Event()
+        other_err = []
+
+        def failing_add(records, **kw):
+            entered.set()
+            proceed.wait(timeout=5)
+            raise RuntimeError("boom before commit")
+
+        def writer1():
+            try:
+                db.store_embedding("a", [1.0, 0.0, 0.0])  # dim 3, will roll back
+            except RuntimeError:
+                pass
+
+        def writer2():
+            entered.wait(timeout=5)
+            # Release writer1 shortly after writer2 enters _check_vectors (which blocks on read_lock
+            # instead of observing uncommitted self.dimension=3!).
+            threading.Timer(0.05, proceed.set).start()
+            try:
+                vecs = db._check_vectors([[1.0, 0.0, 0.0, 0.0]], 1)
+                assert vecs.shape == (1, 4)
+            except Exception as exc:
+                other_err.append(exc)
+
+        db.metadata_store.add = failing_add
+        try:
+            t1 = threading.Thread(target=writer1)
+            t2 = threading.Thread(target=writer2)
+            t1.start()
+            t2.start()
+            t1.join()
+            t2.join()
+        finally:
+            db.metadata_store.add = orig_add
+
+        assert not other_err, other_err
+        assert db.dimension is None
+        db.store_embedding("ok", [1.0, 0.0, 0.0, 0.0])
+        assert db.dimension == 4
+
+
+def test_plan_filter_atomic_snapshot_prevents_phantom_miss_on_concurrent_relocation(tmp_path):
+    """plan_filter() runs inside read_snapshot() so multi-clause queries never lose a relocated doc."""
+    with VectorDatabase(str(tmp_path / "pf_snap"), dimension=2, auto_compact=0, slot_reuse_delay=300) as db:
+        db.store_embeddings_batch(
+            ["doc1", "doc2"],
+            [[1.0, 0.0], [0.0, 1.0]],
+            [{"a": 1, "b": 1}, {"a": 1, "b": 1}],
+        )
+        orig_eq = db.metadata_store._eq_rows
+        calls = [0]
+
+        def racy_eq(key, *args, **kw):
+            res = orig_eq(key, *args, **kw)
+            calls[0] += 1
+            if calls[0] == 1:
+                # Relocate doc1 from row 0 -> row 2 between key 'a' and key 'b' subqueries!
+                t = threading.Thread(
+                    target=lambda: db.update_embedding("doc1", [1.0, 0.0], {"a": 1, "b": 1})
+                )
+                t.start()
+                t.join()
+            return res
+
+        db.metadata_store._eq_rows = racy_eq
+        try:
+            ids, scores, _ = db.find_most_similar([1.0, 0.0], metadata_filter={"a": 1, "b": 1}, k=1)
+        finally:
+            db.metadata_store._eq_rows = orig_eq
+        assert ids == ["doc1"] and np.isclose(scores[0], 1.0)
+
+
+def test_get_vector_slow_path_uses_single_read_snapshot(tmp_path):
+    """get_vector() slow path reads layout_version and row_for atomically under read_snapshot()."""
+    with VectorDatabase(str(tmp_path / "gv_snap"), dimension=4, auto_compact=0, slot_reuse_delay=0) as db:
+        db.store_embedding("a", [1.0, 0.0, 0.0, 0.0])
+        orig_lv = db.metadata_store.layout_version
+        orig_read = db.vector_store.read
+        step = [0]
+
+        def racy_read(rows):
+            if step[0] == 0:
+                step[0] = -1  # suppress racy_lv during helper writes below
+                # Delete "a", write garbage into slot 0 via failing tx, roll back (layout_version still 0).
+                db.delete_embedding("a")
+                orig_add = db.metadata_store.add
+                db.metadata_store.add = lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("fail"))
+                try:
+                    db.store_embedding("garbage", [0.0, 1.0, 0.0, 0.0])
+                except RuntimeError:
+                    pass
+                finally:
+                    db.metadata_store.add = orig_add
+                res = orig_read(rows)  # returns garbage [0,1,0,0]
+                step[0] = 1  # arm racy_lv for get_vector()'s slow path
+                return res
+            return orig_read(rows)
+
+        def racy_lv():
+            lv = orig_lv()
+            if step[0] == 1:
+                step[0] = 2
+                # Commit new "a" reusing slot 0 (bumps layout_version to 1) BETWEEN lv() and row_for()!
+                t = threading.Thread(target=lambda: db.store_embedding("a", [0.0, 0.0, 1.0, 0.0]))
+                t.start()
+                t.join()
+            return lv
+
+        db.vector_store.read = racy_read
+        db.metadata_store.layout_version = racy_lv
+        try:
+            got = db.get_vector("a")
+        finally:
+            db.vector_store.read = orig_read
+            db.metadata_store.layout_version = orig_lv
+        assert np.allclose(got, [0.0, 0.0, 1.0, 0.0], atol=1e-6), f"Returned uncommitted garbage {got}"

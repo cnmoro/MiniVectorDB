@@ -72,35 +72,114 @@ _HAS_POSITIONAL_IO = hasattr(os, "preadv") and hasattr(os, "pwritev")
 _HAS_FADVISE = hasattr(os, "posix_fadvise")
 
 
-# -- ref-counted process-wide BLAS single-thread guard ---------------------
+# -- fork-safe hybrid (process-wide + per-thread) BLAS single-thread guard --
 
 _BLAS_LOCK = threading.Lock()
-_BLAS_ACTIVE_COUNT = 0
-_BLAS_CTX = None
+_BLAS_PID = os.getpid()
 _BLAS_CTRL: Optional[ThreadpoolController] = None
+_BLAS_ACTIVE_COUNT = 0
+_BLAS_SAVED_ORIG: List[Tuple[object, Optional[int]]] = []
+
+
+def _reset_blas_after_fork() -> None:
+    global _BLAS_LOCK, _BLAS_PID, _BLAS_CTRL, _BLAS_ACTIVE_COUNT, _BLAS_SAVED_ORIG
+    _BLAS_LOCK = threading.Lock()
+    _BLAS_PID = os.getpid()
+    _BLAS_CTRL = None
+    _BLAS_ACTIVE_COUNT = 0
+    _BLAS_SAVED_ORIG = []
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_blas_after_fork)
+
+
+def _is_thread_local_blas(lib) -> bool:
+    """Whether ``lib.set_num_threads`` is thread-local rather than process-wide."""
+    api = getattr(lib, "internal_api", None)
+    if api == "mkl":
+        return True
+    if os.name != "nt":
+        if api == "openmp":
+            return True
+        if api == "openblas" and getattr(lib, "threading_layer", None) == "openmp":
+            return True
+    return False
 
 
 @contextmanager
 def _blas_single_thread() -> Iterator[None]:
-    """Limit BLAS to 1 thread during parallel scans without concurrent races."""
-    global _BLAS_ACTIVE_COUNT, _BLAS_CTX, _BLAS_CTRL
-    with _BLAS_LOCK:
-        if _BLAS_ACTIVE_COUNT == 0:
-            if _BLAS_CTRL is None:
+    """Limit BLAS to 1 thread cleanly across pthreads OpenBLAS, MKL, OpenMP, and fork.
+
+    Process-wide BLAS libraries (such as pthreads OpenBLAS or BLIS) are ref-counted
+    under ``_BLAS_LOCK`` so the true baseline thread count is captured once on the
+    ``0 -> 1`` transition and restored on ``1 -> 0`` (calling
+    ``clear_controlling_thread(force=True)`` so threadpoolctl >= 3.6 never drops
+    the restore or permanently pins OpenBLAS to 1 thread). Thread-local libraries
+    (MKL, POSIX OpenMP) are saved and restored independently per thread.
+    """
+    global _BLAS_CTRL, _BLAS_PID, _BLAS_ACTIVE_COUNT, _BLAS_SAVED_ORIG
+    pid = os.getpid()
+    ctrl = _BLAS_CTRL
+    if ctrl is None or _BLAS_PID != pid:
+        with _BLAS_LOCK:
+            if _BLAS_CTRL is None or _BLAS_PID != pid:
                 _BLAS_CTRL = ThreadpoolController()
-            ctx = _BLAS_CTRL.limit(limits=1)
-            ctx.__enter__()
-            _BLAS_CTX = ctx
-        _BLAS_ACTIVE_COUNT += 1
+                _BLAS_PID = pid
+                _BLAS_ACTIVE_COUNT = 0
+                _BLAS_SAVED_ORIG = []
+            ctrl = _BLAS_CTRL
+
+    libs = getattr(ctrl, "lib_controllers", ())
+    proc_libs = []
+    tls_libs = []
+    for lib in libs:
+        if _is_thread_local_blas(lib):
+            tls_libs.append(lib)
+        else:
+            proc_libs.append(lib)
+
+    proc_entered = False
+    if proc_libs:
+        with _BLAS_LOCK:
+            if _BLAS_ACTIVE_COUNT == 0:
+                saved: List[Tuple[object, Optional[int]]] = []
+                for lib in proc_libs:
+                    orig = lib.get_num_threads()
+                    saved.append((lib, orig))
+                    clear_fn = getattr(lib, "clear_controlling_thread", None)
+                    if clear_fn is not None:
+                        clear_fn(force=True)
+                    lib.set_num_threads(1)
+                _BLAS_SAVED_ORIG = saved
+            _BLAS_ACTIVE_COUNT += 1
+            proc_entered = True
+
+    tls_saved: List[Tuple[object, Optional[int]]] = []
     try:
+        for lib in tls_libs:
+            orig = lib.get_num_threads()
+            tls_saved.append((lib, orig))
+            lib.set_num_threads(1)
         yield
     finally:
-        with _BLAS_LOCK:
-            _BLAS_ACTIVE_COUNT -= 1
-            if _BLAS_ACTIVE_COUNT == 0 and _BLAS_CTX is not None:
-                ctx = _BLAS_CTX
-                _BLAS_CTX = None
-                ctx.__exit__(None, None, None)
+        for lib, orig in reversed(tls_saved):
+            if orig is not None:
+                lib.set_num_threads(orig)
+        if proc_entered:
+            with _BLAS_LOCK:
+                _BLAS_ACTIVE_COUNT = max(0, _BLAS_ACTIVE_COUNT - 1)
+                if _BLAS_ACTIVE_COUNT == 0 and _BLAS_SAVED_ORIG:
+                    saved = _BLAS_SAVED_ORIG
+                    _BLAS_SAVED_ORIG = []
+                    for lib, orig in reversed(saved):
+                        clear_fn = getattr(lib, "clear_controlling_thread", None)
+                        if clear_fn is not None:
+                            clear_fn(force=True)
+                        if orig is not None:
+                            lib.set_num_threads(orig)
+                        if clear_fn is not None:
+                            clear_fn(force=True)
 
 
 def _system_memory_bytes() -> Optional[int]:
@@ -411,7 +490,8 @@ class VectorStore:
         new_ref = _RefHandle(new_handle, new_gen)
 
         # Commit new state before updating _pid.
-        self._active_scans = 0
+        with self._scan_count_lock:
+            self._active_scans = 0
         self._generation = new_gen
         self._handle = new_handle
         self._ref_handle = new_ref
@@ -1086,6 +1166,10 @@ class VectorStore:
         chunk_mask_fn: Optional[Callable[[int, int], Optional[np.ndarray]]],
         scale: float,
     ) -> Tuple[np.ndarray, np.ndarray]:
+        # Handle post-fork reset BEFORE touching _active_scans so _reset_after_fork_locked
+        # can never wipe an active scan's +1 and drive _active_scans negative.
+        _ = self._file
+
         total_bytes = n_rows * self.row_bytes
         drop_cache = (
             _HAS_FADVISE
@@ -1095,7 +1179,7 @@ class VectorStore:
 
         with self._scan_count_lock:
             self._active_scans += 1
-            concurrent_scans = self._active_scans
+            concurrent_scans = max(1, self._active_scans)
         try:
             n_workers = max(1, self.scan_threads // concurrent_scans)
             if n_workers > 1 and total_bytes >= PARALLEL_MIN_BYTES and n_rows >= n_workers * 64:
@@ -1115,6 +1199,22 @@ class VectorStore:
                     else None
                 )
                 scores_buf = np.empty(buf_rows, dtype=np.float32)
+                if concurrent_scans > 1:
+                    with _blas_single_thread():
+                        return self._search_slice(
+                            handle=handle,
+                            r_start=0,
+                            r_end=n_rows,
+                            step=step,
+                            query=query,
+                            k=k,
+                            active=active,
+                            chunk_mask_fn=chunk_mask_fn,
+                            scale=scale,
+                            drop_cache=drop_cache,
+                            finalize=True,
+                            buffers=(buf, f32_tile, scores_buf),
+                        )
                 return self._search_slice(
                     handle=handle,
                     r_start=0,
@@ -1131,7 +1231,7 @@ class VectorStore:
                 )
         finally:
             with self._scan_count_lock:
-                self._active_scans -= 1
+                self._active_scans = max(0, self._active_scans - 1)
 
     def _search_full_parallel(
         self,
@@ -1158,7 +1258,7 @@ class VectorStore:
             if a >= b:
                 return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.float32)
             bufs = self._pool_worker_buffers(min(step, b - a))
-            with self._checkout_read_handle() as handle:
+            with _blas_single_thread(), self._checkout_read_handle() as handle:
                 return self._search_slice(
                     handle=handle,
                     r_start=a,
